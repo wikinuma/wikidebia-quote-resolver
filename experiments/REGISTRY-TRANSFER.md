@@ -168,3 +168,54 @@ verrou, sa politique cible et les preuves de revalidation, puis produire
 une projection contrôlée par le validateur. Aucun texte de citation,
 aucune décision éditoriale nouvelle et aucune écriture wiki ne sont
 produits par ces commandes.
+
+
+### Conservation explicite des seuls fragments sélectionnés (expérimentale)
+
+Une autorisation de publication ou une attestation bibliographique ne
+constitue pas une autorisation de conservation ou de transfert. La portée
+`retention` est distincte, liée au document exact et au reçu d'équivalence
+exact par `receipt_sha256`. Elle utilise les mêmes champs de provenance,
+date, preuves et note que les autres attestations. Sa décision explicite
+`retention_reviewed`, `denied` ou `unresolved` distingue
+`local_storage_allowed` et `encrypted_transfer_allowed`, exige une base
+documentée (domaine public, licence compatible ou permission explicite),
+les conditions et leur satisfaction. Une exception de citation contextuelle
+ne suffit pas à ce cache. Aucun droit n'est déduit d'un reçu linguistique.
+
+Seules les autorisations explicites sans terme de validité, en vigueur à
+la date UTC courante et sans attestation concurrente, permettent cette
+première conservation durable. La gestion de droits limités dans le temps
+nécessiterait également une politique d'effacement des copies et sauvegardes;
+elle n'est pas proposée ici. Une nouvelle attestation de rétention
+concurrente invalide et retire atomiquement le fragment de la table logique.
+Ce retrait n'est pas un effacement garanti de toutes les sauvegardes SQLite
+ou des fichiers de travail déjà produits.
+
+Une fois l'attestation explicite enregistrée par `record-attestations`,
+le lot privé suivant peut être enregistré sans recherche ni appel modèle :
+
+    python registry_transfer.py --state "$STATE" retain-passages --batch "$PRIVATE/passages.json" --sha256 "$BATCH_SHA"
+
+Le lot canonique `wikidebia-retained-passage-batch-1` comporte une liste
+`passages`, avec pour chaque passage `receipt_sha256`,
+`retention_sha256` et `fragments` (coordonnées, empreinte et texte exact
+de chaque fragment sélectionné). Tout le lot est validé avant commit,
+les doublons sont refusés, et aucune donnée textuelle ne figure dans le
+résultat de la commande. La table `retained_passages_v1` appartient à la
+même base SQLite privée; ni le reçu v1 ni les autres attestations ne sont
+modifiés. Aucun document entier ou passage hors des limites retenues
+n'est enregistré.
+
+Le parcours de handoff peut utiliser cette table si elle existe. Le
+résolveur revalide toujours l'occurrence française, l'identité intégrale
+du document anglais courant et le reçu choisi. Il vérifie chaque fragment
+conservé et l'autorisation courante avant réutilisation. Un fragment absent,
+non autorisé ou altéré est reconstruit exclusivement depuis le document
+vérifié; un document divergent reste bloquant. Aucun assouplissement de la
+revalidation fraîche, du contrat de handoff ou des contrôles de publication.
+Les exports v1 et v2 demeurent sans texte, même si une autorisation de
+transfert a été enregistrée. Le transfert chiffré des fragments eux-mêmes
+reste à raccorder; ne pas inventer une compatibilité avec l'ancien format.
+Aucune opération sur la campagne historique ni aucun droit réel ne sont
+attestés par les tests synthétiques.
