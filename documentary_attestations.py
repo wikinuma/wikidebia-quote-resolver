@@ -455,5 +455,8 @@ class DocumentaryAttestations:
                 'target_origin': target_origin, 'target_policy_sha256': target_policy_sha256,
                 'use_sha256': use_sha256, 'as_of': as_of,
                 'status': 'reviews_available' if not reasons else 'documentary_review_required',
-                'reasons': reasons, 'scopes': scopes, 'projected_metadata': projected,
+                'reasons': reasons,
+                'scopes': {kind: scopes[kind] for kind in
+                           ('edition', 'passage', 'rights_document', 'rights_use')},
+                'projected_metadata': projected,
                 'auto_publish': False, 'fresh_documentary_verification': False}
