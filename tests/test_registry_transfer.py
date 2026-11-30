@@ -10,7 +10,7 @@ from prepared_resolution import CANDIDATES, REVIEWED, RETRY, INSUFFICIENT
 from prepare_citations import Campaign
 from registry_transfer import (build_selection, export_bundle, import_bundle, inventory,
                                read_private_json, selection_keys)
-from test_citation_registry import RAW, QUOTE, ENGLISH, FR, ref, candidate, document, review
+from test_citation_registry import RAW, QUOTE, ENGLISH, FR, EN, ref, candidate, document, review
 from test_translation_handoff import locked, request
 from translation_handoff import prepare_handoff
 from work_library import WorkLibrary
