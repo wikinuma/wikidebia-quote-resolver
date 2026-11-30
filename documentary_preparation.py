@@ -6,6 +6,7 @@ It can be built directly from the receipts returned by grouped_review.
 Only exact document identity is shared; passage/retention stay receipt-bound.
 """
 from collections import Counter
+from copy import deepcopy
 from alignment_store import encode
 from citation_registry import fingerprint, passage_identity, require_digest
 from documentary_attestations import (
@@ -16,6 +17,7 @@ from documentary_attestations import (
 REQUEST = 'wikidebia-documentary-plan-request-1'
 PLAN = 'wikidebia-documentary-review-plan-1'
 BATCH = 'wikidebia-documentary-review-batch-1'
+REPLY = 'wikidebia-documentary-plan-reply-1'
 MAX_ENTRIES = 50000
 MAX_BYTES = 64 * 1024 * 1024
 
@@ -177,6 +179,67 @@ def summarize(plan):
                                             if r['status'] == 'missing')),
             'ambiguous_receipts': sum(r['status'] != 'recorded_receipt' for r in plan['receipts'].values()),
             'auto_publish': False, 'fresh_documentary_verification': False}
+
+
+
+def expand_reply(plan, plan_sha, reply, reply_sha):
+    """Assemble immutable identity fields mechanically from the trusted plan.
+
+    The reviewer supplies only explicit documentary findings, not repeated
+    document/receipt identities or cryptographic digests of new editions.
+    No affirmative flag, source URL, date or rights basis is invented here.
+    """
+    require_digest(plan_sha)
+    require_digest(reply_sha)
+    fields(reply, {'schema', 'plan_sha256', 'reviews'})
+    if (fingerprint(plan) != plan_sha or plan.get('schema') != PLAN
+            or reply['schema'] != REPLY or reply['plan_sha256'] != plan_sha
+            or not isinstance(reply['reviews'], list) or len(reply['reviews']) > MAX_ENTRIES
+            or len(encode(reply).encode('utf-8')) + 1 > MAX_BYTES
+            or fingerprint(reply) != reply_sha):
+        raise ValueError('documentary_plan_reply_mismatch')
+    entries = {}
+    for row in reply['reviews']:
+        fields(row, {'task_sha256', 'review', 'decision'})
+        key = require_digest(row['task_sha256'])
+        task = plan['tasks'].get(key)
+        if task is None or task['status'] != 'missing' or key in entries:
+            raise ValueError('documentary_reply_outside_plan')
+        document = plan['documents'][task['document_sha256']]
+        if scope_key(document, task['scope']) != key:
+            raise ValueError('documentary_reply_scope_mismatch')
+        decision = deepcopy(row['decision'])
+        if not isinstance(decision, dict):
+            raise ValueError('invalid_documentary_reply_decision')
+        if task['scope']['kind'] == 'passage' and 'edition_attestation_sha256' in decision:
+            raise ValueError('documentary_reply_edition_reference_is_mechanical')
+        entries[key] = {'schema': 'wikidebia-documentary-attestation-1',
+                        'document': document, 'scope': task['scope'],
+                        'origin_receipt_sha256': task['origin_receipt_sha256'],
+                        'review': row['review'], 'decision': decision,
+                        'auto_publish': False}
+    for entry in entries.values():
+        if entry['scope']['kind'] != 'passage':
+            continue
+        edition_key = scope_key(entry['document'], {'kind': 'edition'})
+        if edition_key in entries:
+            digest = fingerprint(entries[edition_key])
+        else:
+            edition = plan['tasks'].get(edition_key)
+            if edition is None or edition['status'] != 'attestation_found':
+                raise ValueError('documentary_reply_edition_required')
+            digest = edition['attestation_sha256s'][0]
+        entry['decision']['edition_attestation_sha256'] = digest
+    for entry in entries.values():
+        validate_attestation(entry)
+    return {'schema': BATCH, 'attestations': [entries[key] for key in sorted(entries)]}
+
+
+def record_planned_reply(registry, plan, plan_sha, reply, reply_sha, *, as_of):
+    batch = expand_reply(plan, plan_sha, reply, reply_sha)
+    result = record_planned_reviews(registry, plan, plan_sha, batch, fingerprint(batch),
+                                    as_of=as_of)
+    return {**result, 'reply_sha256': reply_sha}
 
 
 def record_planned_reviews(registry, plan, plan_sha, batch, batch_sha, *, as_of):
