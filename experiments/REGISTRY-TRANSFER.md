@@ -121,3 +121,44 @@ dans tout contrôle d'import identique avant de pouvoir le court-circuiter.
 Le transfert ne valide pas la vérité des attestations, ne reconstitue pas
 les citations et n'autorise aucune publication. La recherche anticipée,
 le routage MIA et les vérifications par occurrence restent inchangés.
+
+### Réutilisation d'un dossier documentaire par passage
+
+Le registre distingue désormais les attestations d'édition, de droits
+applicables au document, de droits propres à un usage et les attestations
+de passage. Cette dernière catégorie est rattachée au reçu linguistique
+exact et à l'empreinte de l'attestation bibliographique examinée. Elle
+conserve le jugement explicite sur l'authorship, la complétude, les limites
+et les valeurs de page/localisation propres au passage. Une attestation
+d'édition ne valide jamais seule un autre passage. Les décisions négatives,
+les preuves concurrentes et les dates d'expiration restent conservées.
+Un crédit de traduction qui n'est pas déjà représenté dans les champs
+bibliographiques vérifiés empêche la réutilisation automatique.
+
+Deux commandes privées réutilisent le verrou de campagne et la même base :
+
+    python registry_transfer.py --state "$STATE" record-attestations --batch "$PRIVATE/reviews.json" --sha256 "$BATCH_SHA"
+    python registry_transfer.py --state "$STATE" query-attestations --request "$PRIVATE/query.json" --sha256 "$QUERY_SHA" --out "$PRIVATE/result.json"
+
+Le lot de revues canonique porte le schéma
+`wikidebia-documentary-review-batch-1` et une liste `attestations`
+d'attestations intégrales explicites. Son import est atomique, sans
+déduction de droits ni reprise rétrospective. La requête porte le schéma
+`wikidebia-documentary-query-1`, `target_origin`,
+`target_policy_sha256` et `items`, avec pour chaque occurrence un
+`id`, `receipt_sha256`, le `document` exact et `use_sha256`.
+Le résultat contient les décisions applicables ou motifs d'abstention
+et les reçus d'origine des attestations, dédupliqués par empreinte.
+La commande fixe la date de consultation au jour UTC courant. Les
+empreintes du contexte et de la politique doivent être fournies par un
+consommateur de confiance ; ce module n'en invente pas la teneur.
+
+Le statut `reviews_available` indique uniquement que les revues
+documentaires structurées ont été trouvées. Il ne prouve ni une
+revalidation fraîche du passage, ni l'applicabilité effective d'une
+exception de citation au texte anglais final, ni l'autorisation de
+publication. Le kit devra vérifier indépendamment le dossier contre son
+verrou, sa politique cible et les preuves de revalidation, puis produire
+une projection contrôlée par le validateur. Aucun texte de citation,
+aucune décision éditoriale nouvelle et aucune écriture wiki ne sont
+produits par ces commandes.
