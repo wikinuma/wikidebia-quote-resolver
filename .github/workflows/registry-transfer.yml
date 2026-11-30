@@ -7,6 +7,8 @@ on:
       - 'citation_registry.py'
       - 'tests/test_registry_transfer.py'
       - 'documentary_attestations.py'
+      - 'retained_passages.py'
+      - 'tests/test_retained_passages.py'
       - 'tests/test_documentary_attestations.py'
       - 'translation_handoff.py'
       - 'experiments/REGISTRY-TRANSFER.md'
