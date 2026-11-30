@@ -202,6 +202,8 @@ def lookup_known(registry, case, audit):
     found = PreparedCorrespondences(registry).lookup(case)
     if found is None or found['reason'] != 'prepared_correspondence_pending':
         return found
+    if audit is None:
+        return found
     entry = found['correspondence']['entry']
     # Preserve all unresolved/staged records as explicit reservations.
     # A staged receipt missing from the registry is not a new search miss.
@@ -229,11 +231,15 @@ def lookup_known(registry, case, audit):
         text, _ = text_and_starts(doc)
         fragments = []
         end = -1
+        total_chars = 0
         for target in next(iter(selections.values())):
             check_target(doc, target)
             lo, hi = target['char_start'], target['char_end']
             if lo < end or hi > len(text) or hi <= lo:
                 raise ValueError('prepared_correspondence_span_order')
+            total_chars += hi - lo
+            if total_chars > 15000:
+                raise ValueError('prepared_correspondence_payload_limit')
             passage = text[lo:hi]
             if sha(passage.encode()) != target['text_sha256']:
                 raise ValueError('prepared_correspondence_span_changed')
