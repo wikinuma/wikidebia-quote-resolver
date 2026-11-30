@@ -10,7 +10,7 @@ from alignment_store import document_identity
 from citation_registry import CitationRegistry, fingerprint
 from documentary_attestations import DocumentaryAttestations, SCHEMA
 from prepared_resolution import REVIEWED, RETRY
-from registry_transfer import export_bundle, import_bundle
+from registry_transfer import BUNDLE_WITH_RETAINED_PASSAGES, export_bundle, import_bundle
 from retained_passages import BATCH, RetainedPassages, TABLE
 from test_citation_registry import RAW, QUOTE, ENGLISH, candidate, document, ref, review
 from test_translation_handoff import locked, request
@@ -201,6 +201,95 @@ class RetainedPassagesTests(TestCase):
         self.assertEqual([r['text'] for r in self.store.load(key)], [ENGLISH[:20], ENGLISH[43:]])
         with patch('citation_registry.selected_fragments', side_effect=AssertionError('Unexpected reconstruction')):
             self.assertEqual(self.registry.reconstruct(raw, rf, self.doc, retained=self.store), restored)
+
+
+    def destination(self):
+        other = WorkLibrary(Path(self.tmp.name) / 'destination.sqlite3')
+        self.addCleanup(other.db.close)
+        return CitationRegistry(other.db)
+
+    def test_v3_exports_only_explicitly_transferable_fragments_and_imports_once(self):
+        sha = self.reviews.record(self.permission(transfer=True))
+        self.save(self.batch(sha))
+        raw = RAW.replace(QUOTE, 'Autre citation de test.')
+        rf = ref(raw)
+        key = self.registry.record(raw, rf, self.doc, candidate(self.doc),
+                                   review(raw, rf, self.doc, candidate(self.doc)))['entry_sha256']
+        local = self.reviews.record(self.permission(key))
+        self.save(self.batch(local, receipt=key))
+        bundle = export_bundle(self.registry, include_retained_passages=True)
+        self.assertEqual(bundle['schema'], BUNDLE_WITH_RETAINED_PASSAGES)
+        self.assertEqual(bundle['retained_passages'], self.batch(sha)['passages'])
+        self.assertEqual(len(bundle['entries']), 2)
+        self.assertEqual(len(bundle['documentary_attestations']), 2)
+        dest = self.destination()
+        with self.assertRaisesRegex(ValueError, 'explicit_opt_in'):
+            import_bundle(dest, bundle, fingerprint(bundle))
+        result = import_bundle(dest, bundle, fingerprint(bundle), allow_retained_passages=True)
+        self.assertEqual(result['retained_inserted'], 1)
+        self.assertEqual(result['retained_skipped'], 0)
+        again = import_bundle(dest, bundle, fingerprint(bundle), allow_retained_passages=True)
+        self.assertEqual(again['retained_already_present'], 1)
+        self.assertEqual(again['retained_inserted'], 0)
+        self.assertEqual(RetainedPassages(dest).load(self.receipt), self.restored['fragments'])
+        self.assertIsNone(RetainedPassages(dest).load(key))
+        self.assertFalse(result['auto_publish'])
+        self.assertNotIn(ENGLISH, repr(result))
+
+    def test_v3_rejects_text_without_transfer_permission_and_altered_fragments(self):
+        sha = self.reviews.record(self.permission(transfer=True))
+        self.save(self.batch(sha))
+        bundle = export_bundle(self.registry, include_retained_passages=True)
+        for fault in ('text', 'missing_permission', 'local_only', 'duplicate'):
+            invalid = deepcopy(bundle)
+            if fault == 'text':
+                invalid['retained_passages'][0]['fragments'][0]['text'] += '!'
+            elif fault == 'missing_permission':
+                invalid['documentary_attestations'] = []
+            elif fault == 'local_only':
+                row = invalid['documentary_attestations'][0]
+                row['entry']['decision']['encrypted_transfer_allowed'] = False
+                row['attestation_sha256'] = fingerprint(row['entry'])
+                invalid['retained_passages'][0]['retention_sha256'] = row['attestation_sha256']
+            else:
+                invalid['retained_passages'] *= 2
+            dest = self.destination()
+            with self.assertRaises(ValueError):
+                import_bundle(dest, invalid, fingerprint(invalid), allow_retained_passages=True)
+            self.assertEqual(dest.db.execute('SELECT count(*) FROM prepared_citations_v1').fetchone()[0], 0)
+
+    def test_v3_local_denial_prevents_import_without_losing_metadata(self):
+        sha = self.reviews.record(self.permission(transfer=True))
+        self.save(self.batch(sha))
+        bundle = export_bundle(self.registry, include_retained_passages=True)
+        dest = self.destination()
+        import_bundle(dest, export_bundle(self.registry), fingerprint(export_bundle(self.registry)))
+        store = RetainedPassages(dest)
+        store.reviews.record(self.permission(allowed=False))
+        result = import_bundle(dest, bundle, fingerprint(bundle), allow_retained_passages=True)
+        self.assertEqual(result['attestations_inserted'], 1)
+        self.assertEqual(result['retained_skipped'], 1)
+        self.assertIsNone(store.load(self.receipt))
+
+    def test_v3_new_denial_removes_previously_imported_fragment(self):
+        sha = self.reviews.record(self.permission(transfer=True))
+        self.save(self.batch(sha))
+        first = export_bundle(self.registry, include_retained_passages=True)
+        dest = self.destination()
+        import_bundle(dest, first, fingerprint(first), allow_retained_passages=True)
+        store = RetainedPassages(dest)
+        self.assertIsNotNone(store.load(self.receipt))
+        self.reviews.record(self.permission(allowed=False))
+        revised = export_bundle(self.registry, include_retained_passages=True)
+        self.assertEqual(revised['retained_passages'], [])
+        self.assertEqual(len(revised['documentary_attestations']), 2)
+        import_bundle(dest, revised, fingerprint(revised), allow_retained_passages=True)
+        self.assertIsNone(store.load(self.receipt))
+        self.assertEqual(dest.db.execute('SELECT count(*) FROM ' + TABLE).fetchone()[0], 0)
+        # A replay of an old snapshot cannot erase the contrary decision.
+        result = import_bundle(dest, first, fingerprint(first), allow_retained_passages=True)
+        self.assertEqual(result['retained_skipped'], 1)
+        self.assertIsNone(store.load(self.receipt))
 
 
 if __name__ == '__main__':
