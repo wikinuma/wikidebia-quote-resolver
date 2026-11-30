@@ -16,6 +16,7 @@ import time
 from urllib.parse import urlsplit, unquote
 
 from alignment import text_and_starts
+from external_documents import external_provider, extract_document
 from benchmark_index import write
 from navigation import canonical_mia, raw_parse, extract_citation_ref, error_kind
 from pilot_full import PilotClient, extract_blocks, html_revision, soup, wr_title
@@ -55,6 +56,11 @@ def documented_state_mirror(url):
 def document_provider(url,lang):
     if not valid_url(url):
         raise ValueError('unexpected_document_url')
+    external=external_provider(url)
+    if external:
+        if lang!='en':
+            raise ValueError('external_english_target_only')
+        return external
     if canonical_mia(url):
         if lang=='en' and '/francais/' in url:
             raise ValueError('french_target_url')
@@ -159,12 +165,17 @@ class Auditor:
                     header = norm(s.get_text(' ', strip=True))
                     if any(label not in header for label in STATE_MIRROR_LABELS):
                         raise ValueError('mirror_edition_metadata_unconfirmed')
-                doc=Document(final,extract_blocks(body,provider=='wikirouge'),sha(body),
-                             (STATE_MIRROR_TITLE if mirror else wr_title(final,lang) or ''),html_revision(s) if provider=='wikirouge' else None)
+                metadata={}
+                if external_provider(final):
+                    blocks,revision,metadata=extract_document(body,final)
+                    doc=Document(final,blocks,sha(body),revision=revision)
+                else:
+                    doc=Document(final,extract_blocks(body,provider=='wikirouge'),sha(body),
+                                 (STATE_MIRROR_TITLE if mirror else wr_title(final,lang) or ''),html_revision(s) if provider=='wikirouge' else None)
                 if not doc.blocks:
                     raise ValueError('empty_document')
                 self.publication[key]={'url':final,'lang':lang,'document_sha256':doc.digest,
-                                       **publication_metadata(body,provider)}
+                                       **publication_metadata(body,provider),**metadata}
                 self.docs[key]=doc
             except Exception as exc:
                 failure={'status':'document_unavailable','error':error_kind(exc),'url':url}
