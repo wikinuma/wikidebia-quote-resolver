@@ -275,5 +275,116 @@ class DocumentaryAttestationsTests(unittest.TestCase):
         self.assertEqual(len(export_bundle(self.registry)['entries']), 2)
 
 
+    def passage(self, edition_sha, receipt=None, **updates):
+        receipt = receipt or self.a
+        value = self.edition()
+        value['origin_receipt_sha256'] = receipt
+        value['scope'] = {'kind': 'passage', 'receipt_sha256': receipt}
+        value['decision'] = {
+            'status': 'confirmed', 'edition_attestation_sha256': edition_sha,
+            'page': '12', 'location': 'Synthetic chapter',
+            'same_work_and_authorship_confirmed': True,
+            'full_meaning_and_boundaries_confirmed': True,
+            'passage_metadata_reviewed': True,
+            **updates,
+        }
+        return value
+
+    def applicability(self, receipt=None, **kwargs):
+        opts = {'target_origin': ORIGIN, 'target_policy_sha256': POLICY,
+                'use_sha256': USE_A, 'as_of': '2026-02-01'}
+        opts.update(kwargs)
+        return self.store.applicability(receipt or self.a, self.identity, **opts)
+
+    def complete_document(self, *, credit=True):
+        edition = self.edition()
+        # The synthetic credit is explicitly represented in reviewed metadata.
+        if credit:
+            edition['decision']['metadata']['publisher'] = 'Test publisher; Test translator'
+        else:
+            edition['decision']['metadata']['translation_credit'] = None
+        edition_sha = self.store.record(edition)
+        self.store.record(self.rights())
+        return edition_sha
+
+    def test_applicability_shares_document_but_not_passage_review(self):
+        edition_sha = self.complete_document()
+        self.store.record(self.passage(edition_sha))
+        result = self.applicability()
+        self.assertEqual(result['status'], 'reviews_available')
+        self.assertFalse(result['auto_publish'])
+        self.assertFalse(result['fresh_documentary_verification'])
+        self.assertEqual(self.applicability(self.b)['reasons'], ['passage:missing'])
+        self.store.record(self.passage(edition_sha, self.b, page='28', location=None))
+        result_b = self.applicability(self.b)
+        self.assertEqual(result_b['status'], 'reviews_available')
+        self.assertEqual(result_b['scopes']['passage']['attestations'][0]['entry']['decision']['page'],
+                         '28')
+        self.assertEqual(result['scopes']['edition'], result_b['scopes']['edition'])
+
+    def test_applicability_never_infers_review_or_credit(self):
+        edition_sha = self.store.record(self.edition())
+        self.store.record(self.rights())
+        self.assertIn('passage:missing', self.applicability()['reasons'])
+        self.store.record(self.passage(edition_sha))
+        self.assertEqual(self.applicability()['reasons'], ['edition:translation_credit_not_represented'])
+        self.assertEqual(self.applicability()['status'], 'documentary_review_required')
+
+    def test_applicability_rejects_wrong_edition_passage_and_rights_context(self):
+        edition_sha = self.complete_document(credit=False)
+        wrong = self.passage('f' * 64)
+        self.store.record(wrong)
+        self.assertIn('passage:edition_attestation_mismatch', self.applicability()['reasons'])
+        self.store.record(self.passage(edition_sha, self.b))
+        for kwargs in ({'target_origin': 'https://other.example.org'},
+                       {'target_policy_sha256': 'f' * 64}):
+            self.assertIn('applicable_rights_missing', self.applicability(self.b, **kwargs)['reasons'])
+        self.assertEqual(self.applicability(self.b)['status'], 'reviews_available')
+
+    def test_applicability_preserves_negative_and_competing_decisions(self):
+        edition_sha = self.complete_document(credit=False)
+        self.store.record(self.passage(edition_sha))
+        denied = self.rights(per_use=True)
+        denied['decision'].update(status='denied', basis=None,
+                                  all_conditions_representable=False)
+        self.store.record(denied)
+        self.assertIn('rights_use:denied', self.applicability()['reasons'])
+        self.assertEqual(self.applicability(use_sha256=USE_B)['status'], 'reviews_available')
+        self.store.record(self.rights(per_use=True))
+        self.assertIn('rights_use:competing_attestations', self.applicability()['reasons'])
+        negative = self.passage(edition_sha, self.b, status='unresolved',
+                                full_meaning_and_boundaries_confirmed=False)
+        self.store.record(negative)
+        self.assertIn('passage:unresolved', self.applicability(self.b)['reasons'])
+
+    def test_applicability_requires_explicit_complete_passage_and_exact_receipt(self):
+        edition_sha = self.complete_document(credit=False)
+        for field in ('same_work_and_authorship_confirmed', 'full_meaning_and_boundaries_confirmed',
+                      'passage_metadata_reviewed'):
+            with self.assertRaises(ValueError):
+                self.store.record(self.passage(edition_sha, **{field: False}))
+        wrong = self.passage(edition_sha)
+        wrong['scope']['receipt_sha256'] = self.b
+        with self.assertRaises(ValueError):
+            self.store.record(wrong)
+        self.assertIn('passage:missing', self.applicability()['reasons'])
+        passage = self.passage(edition_sha)
+        passage['review']['valid_until'] = '2026-01-31'
+        self.store.record(passage)
+        self.assertIn('passage:expired', self.applicability()['reasons'])
+
+    def test_passage_attestation_transfers_with_original_receipt_and_edition(self):
+        edition_sha = self.complete_document(credit=False)
+        self.store.record(self.passage(edition_sha))
+        before = self.applicability()
+        bundle = export_bundle(self.registry, include_attestations=True)
+        dest = self.destination()
+        result = import_bundle(dest, bundle, fingerprint(bundle))
+        self.assertEqual(result['attestations_inserted'], 3)
+        self.store = DocumentaryAttestations(dest)
+        self.assertEqual(self.applicability(), before)
+        self.assertEqual(self.applicability(self.b)['reasons'], ['passage:missing'])
+
+
 if __name__ == '__main__':
     unittest.main()
