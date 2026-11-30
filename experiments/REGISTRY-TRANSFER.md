@@ -317,3 +317,43 @@ nouvelle base. Le compteur `remaining_missing_by_kind` permet de
 reprendre uniquement les lacunes ; un zéro n'est pas une autorisation
 de publication (des tâches peuvent être bloquées). Le cache textuel
 reste soumis à `retain-passages` et à une permission explicite distincte.
+
+
+### Déclenchement dans la préparation des nouveaux lots (opt-in)
+
+Dans le parcours de campagne hors Codex, l'option de confiance
+`--documentary-policy-sha256 "$TARGET_POLICY_SHA"` sur `apply` ou
+`apply-many` produit directement le plan documentaire des reçus acceptés,
+sans commande `plan-attestations` intermédiaire.
+
+    python prepare_citations.py --state "$STATE" apply-many "$PRIVATE/replies.json" \
+        --documentary-policy-sha256 "$TARGET_POLICY_SHA" --documentary-retention
+
+Le site cible par défaut est `https://en.wikidebates.org` ; l'option
+`--documentary-target-origin` permet un autre périmètre explicitement
+configuré. `--documentary-retention` est facultative. L'empreinte de
+politique provient toujours du consommateur de confiance, pas du
+réviseur. Sans cette option de politique, le comportement et le format
+des résultats historiques sont inchangés.
+
+Une vague produit un seul plan, même lorsque certains paquets ont été
+refusés. Seuls les reçus exacts des réponses effectivement appliquées
+figurent dans le plan ; les abstentions et les paquets refusés sont
+exclus. Le résultat contient le chemin privé et le résumé sous
+`documentary_plan`. Le fichier canonique, écrit atomiquement sous
+`outgoing/documentary-plan-<sha256>.json`, est adressé par son empreinte.
+La réapplication de la même réponse déjà appliquée peut recréer ce
+plan à partir des reçus exacts de ce paquet, sans relecture de la
+source française ni du document anglais. Les empreintes du paquet,
+la réponse identique enregistrée et les coordonnées des reçus sont
+contrôlées. Si le registre a changé entre-temps, le nouveau plan
+représente son état courant ; aucun ancien dossier n'est inventorié
+automatiquement. Une réponse différente n'est pas une reprise valide.
+
+La même option explicite est disponible sur `grouped_review.py apply`
+et `translation_handoff.py apply` pour leurs lots propres. Ces deux
+commandes conservent leur revalidation linguistique habituelle.
+Le kit ne transmet pas cette option lors du parcours Codex courant.
+Ce déclenchement prépare des tâches, non des attestations : il ne
+consulte aucun site de droits, n'appelle aucun modèle, n'accorde
+aucune autorisation, et ne publie rien.
