@@ -260,10 +260,10 @@ def export_bundle(registry, *, source_keys=None, known=None, selection=None, sel
         if any(v is not None for v in (source_keys, known, selection, selection_sha)):
             raise ValueError('documentary_transfer_requires_full_snapshot')
         from documentary_attestations import DocumentaryAttestations
-        store = DocumentaryAttestations(registry)
         db = registry.db
         if db.in_transaction:
             raise ValueError('transfer_requires_clean_transaction')
+        store = DocumentaryAttestations(registry)
         db.execute('BEGIN')
         with db:
             rows = _stored_rows(registry)
