@@ -318,6 +318,11 @@ class DocumentaryAttestationsTests(unittest.TestCase):
         self.store.record(self.passage(edition_sha, self.b, page='28', location=None))
         result_b = self.applicability(self.b)
         self.assertEqual(result_b['status'], 'reviews_available')
+        self.assertEqual(result['projected_metadata']['page'], '12')
+        self.assertEqual(result_b['projected_metadata']['page'], '28')
+        self.assertIsNone(result_b['projected_metadata']['location'])
+        self.assertNotIn('translation_credit', result_b['projected_metadata'])
+        self.assertIn('Test translator', result_b['projected_metadata']['publisher'])
         self.assertEqual(result_b['scopes']['passage']['attestations'][0]['entry']['decision']['page'],
                          '28')
         self.assertEqual(result['scopes']['edition'], result_b['scopes']['edition'])
@@ -329,6 +334,7 @@ class DocumentaryAttestationsTests(unittest.TestCase):
         self.store.record(self.passage(edition_sha))
         self.assertEqual(self.applicability()['reasons'], ['edition:translation_credit_not_represented'])
         self.assertEqual(self.applicability()['status'], 'documentary_review_required')
+        self.assertIsNone(self.applicability()['projected_metadata'])
 
     def test_applicability_rejects_wrong_edition_passage_and_rights_context(self):
         edition_sha = self.complete_document(credit=False)
@@ -420,6 +426,16 @@ class DocumentaryAttestationsTests(unittest.TestCase):
         self.assertEqual(result['request_sha256'], fingerprint(request))
         self.assertEqual(set(result['origin_receipts']), {self.a, self.b})
         self.assertTrue(all(fingerprint(v) == k for k, v in result['origin_receipts'].items()))
+        self.assertEqual(len(result['attestations']), 4)
+        self.assertTrue(all(fingerprint(v) == k for k, v in result['attestations'].items()))
+        first, second = [r['applicability']['scopes'] for r in result['rows']]
+        self.assertEqual(first['edition'], second['edition'])
+        self.assertEqual(first['rights_document'], second['rights_document'])
+        self.assertNotEqual(first['passage'], second['passage'])
+        for scopes in (first, second):
+            for scope in scopes.values():
+                self.assertNotIn('attestations', scope)
+                self.assertTrue(set(scope['attestation_sha256s']) <= set(result['attestations']))
         self.assertEqual([r['applicability']['status'] for r in result['rows']],
                          ['reviews_available', 'reviews_available'])
         self.assertNotIn(QUOTE, repr(result))
