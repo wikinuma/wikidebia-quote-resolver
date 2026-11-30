@@ -120,7 +120,7 @@ def bind_occurrence(item, load_raw):
 
 def prepare_handoff(request, registry, retrieval, load_raw, audit, *,
                     search_missing=True, max_payload_chars=120000, batch_size=6, retained=None,
-                    exact_misses_only=False):
+                    exact_misses_only=False, wave_seen=None):
     request_sha = validate_request(request)
     if max_payload_chars < 1 or batch_size < 1:
         raise ValueError('invalid_translation_handoff_limits')
@@ -150,6 +150,12 @@ def prepare_handoff(request, registry, retrieval, load_raw, audit, *,
         key = (ref['revision'], ref['template_index'])
         occurrence_ids[key] += 1
 
+    if wave_seen is not None:
+        # Include even the bindings that are ambiguous within this batch.
+        # Never let a later batch select a duplicate of such an occurrence.
+        if wave_seen.intersection(occurrence_ids):
+            raise ValueError('translation_wave_duplicate_pinned_occurrence')
+        wave_seen.update(occurrence_ids)
     candidates = []
     for cid, case in cases.items():
         row = rows[cid]
@@ -246,15 +252,8 @@ def prepare_wave(requests, registry, load_raw, audit, client, open_retrieval, pe
         a, r = audit.client.requests, client.requests
         handoff = prepare_handoff(request, registry, retrieval, load_raw, audit,
                                   search_missing=search, retained=retained,
-                                  exact_misses_only=True, max_payload_chars=max_payload_chars)
-        if not search:
-            for row in handoff['rows']:
-                ref = row.get('citation_ref')
-                if ref is not None:
-                    key = (ref['revision'], ref['template_index'])
-                    if key in seen_pinned:
-                        raise ValueError('translation_wave_duplicate_pinned_occurrence')
-                    seen_pinned.add(key)
+                                  exact_misses_only=True, max_payload_chars=max_payload_chars,
+                                  wave_seen=None if search else seen_pinned)
         summary = persist(handoff)
         summary.update(fresh_audit_requests=audit.client.requests-a,
                        retrieval_requests=client.requests-r)
