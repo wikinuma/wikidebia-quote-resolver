@@ -257,6 +257,10 @@ class TranslationHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'duplicate_pinned_occurrence'):
             prepare_wave([a,request(locked(cid='A0001-C002'))],self.registry,self.raw,
                          self.audit,client,forbidden,aggregate,lookup_only=True)
+        duplicate_batch = request(locked(),locked(cid='A0001-C002'))
+        with self.assertRaisesRegex(ValueError,'duplicate_pinned_occurrence'):
+            prepare_wave([duplicate_batch,request(locked(cid='A0001-C003'))],
+                         self.registry,self.raw,self.audit,client,forbidden,aggregate,lookup_only=True)
 
     def test_wave_search_does_not_replace_a_newly_present_unvalidated_receipt(self):
         from contextlib import contextmanager
