@@ -417,6 +417,13 @@ def main(argv=None):
     s = sub.add_parser('import')
     s.add_argument('--bundle', type=Path, required=True)
     s.add_argument('--sha256', required=True)
+    s = sub.add_parser('record-attestations')
+    s.add_argument('--batch', type=Path, required=True)
+    s.add_argument('--sha256', required=True)
+    s = sub.add_parser('query-attestations')
+    s.add_argument('--request', type=Path, required=True)
+    s.add_argument('--sha256', required=True)
+    s.add_argument('--out', type=Path, required=True)
     args = p.parse_args(argv)
     if args.command == 'select':
         value = build_selection(read_private_json(path) for path in args.request)
@@ -445,6 +452,21 @@ def main(argv=None):
             registry = CitationRegistry(library.db)
             if args.command == 'import':
                 result = import_bundle(registry, read_private_json(args.bundle), args.sha256)
+            elif args.command in ('record-attestations', 'query-attestations'):
+                from documentary_attestations import DocumentaryAttestations
+                store = DocumentaryAttestations(registry)
+                if args.command == 'record-attestations':
+                    result = store.record_many(read_private_json(args.batch), args.sha256)
+                else:
+                    from datetime import datetime, timezone
+                    value = store.query_many(read_private_json(args.request), args.sha256,
+                                             as_of=datetime.now(timezone.utc).date().isoformat())
+                    out = private_dir(args.out.parent) / args.out.name
+                    write_private(out, value)
+                    result = {'sha256': fingerprint(value), 'occurrences': len(value['rows']),
+                              'reviews_available': sum(r['applicability']['status'] == 'reviews_available'
+                                                       for r in value['rows']),
+                              'auto_publish': False, 'fresh_documentary_verification': False}
             else:
                 if args.command == 'inventory':
                     value = inventory(registry, args.source_key, selection=selection,
