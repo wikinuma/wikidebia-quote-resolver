@@ -357,3 +357,29 @@ Le kit ne transmet pas cette option lors du parcours Codex courant.
 Ce déclenchement prépare des tâches, non des attestations : il ne
 consulte aucun site de droits, n'appelle aucun modèle, n'accorde
 aucune autorisation, et ne publie rien.
+
+
+### Mutualisation des lectures à l'intérieur d'un Work
+
+La commande expérimentale `translation_handoff.py --state "$STATE"
+--audit-budget N prepare-wave --request ... --request ... --out ...`
+traite plusieurs demandes ordinaires (200 occurrences au maximum par
+demande), toutes liées au même verrou français. Chaque handoff conserve
+son format et son identité propres. L'auditeur et le chargeur de révisions
+fraîches existants sont partagés pendant ce seul processus. Les budgets
+de lecture et de recherche restent globaux. Une phase lookup-only
+couvre toutes les demandes avant l'ouverture éventuelle de l'index
+de recherche ; seul un reçu réellement absent peut entrer dans la
+seconde phase, jamais un échec de revalidation ni un conflit. Avec
+`--lookup-only`, aucun index de recherche n'est ouvert. Les identifiants
+et l'unicité des occurrences épinglées sont contrôlés à l'échelle de la
+vague. Les documents courants sont toujours vérifiés ; aucun cache
+persistant de fraîcheur, aucune dispense inter-Works et aucune
+nouvelle attestation de droits ne résultent de cette mutualisation.
+
+Le fichier de résumé privé et son empreinte (seule sortie standard)
+permettent au kit de contrôler indépendamment tous les handoffs, les
+sous-ensembles de recherches et les compteurs différentiels de budget.
+Un échec ne constitue pas un achèvement de la vague. Les commandes
+historiques restent disponibles et le nouveau parcours n'est utilisé
+qu'après activation coordonnée du kit et du pin du résolveur.
