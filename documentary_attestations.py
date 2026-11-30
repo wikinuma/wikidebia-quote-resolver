@@ -2,7 +2,8 @@
 
 No quotation text, new semantic decisions, network access or permission grant.
 Only exact document identity is shared; a document may be narrower than an
-edition. Never infer identity between URLs, or reuse page/location fields.
+edition. Never infer identity between URLs, or share page/location fields
+between different receipts.
 The trusted caller must provide explicitly reviewed attestations and must still
 revalidate the French occurrence and English fragments before using them.
 """
@@ -75,6 +76,9 @@ def validate_scope(scope):
     kind = scope.get('kind')
     if kind == 'edition':
         fields(scope, {'kind'})
+    elif kind == 'passage':
+        fields(scope, {'kind', 'receipt_sha256'})
+        require_digest(scope['receipt_sha256'])
     elif kind in ('rights_document', 'rights_use'):
         expected = {'kind', 'target_origin', 'target_policy_sha256'}
         if kind == 'rights_use':
@@ -105,7 +109,7 @@ def validate_attestation(value):
     document, scope = value['document'], value['scope']
     key = scope_key(document, scope)
     kind = scope['kind']
-    if kind == 'rights_use' and scope['receipt_sha256'] != value['origin_receipt_sha256']:
+    if kind in ('passage', 'rights_use') and scope['receipt_sha256'] != value['origin_receipt_sha256']:
         raise ValueError('documentary_use_receipt_mismatch')
     review = value['review']
     fields(review, {'reviewer', 'reviewed_on', 'valid_until',
@@ -140,6 +144,25 @@ def validate_attestation(value):
                 or not metadata['authors']
                 or not (metadata['work'] or metadata['article'])):
             raise ValueError('documentary_edition_identity_mismatch')
+    elif kind == 'passage':
+        fields(decision, {'status', 'edition_attestation_sha256', 'page', 'location',
+                          'same_work_and_authorship_confirmed',
+                          'full_meaning_and_boundaries_confirmed',
+                          'passage_metadata_reviewed'})
+        if decision['status'] not in ('confirmed', 'denied', 'unresolved'):
+            raise ValueError('invalid_documentary_passage_status')
+        require_digest(decision['edition_attestation_sha256'])
+        for name in ('page', 'location'):
+            if decision[name] is not None:
+                nonempty(decision[name])
+        checks = ('same_work_and_authorship_confirmed',
+                  'full_meaning_and_boundaries_confirmed', 'passage_metadata_reviewed')
+        if any(type(decision[name]) is not bool for name in checks):
+            raise ValueError('invalid_documentary_passage_review')
+        if decision['status'] == 'confirmed' and not all(decision[name] for name in checks):
+            raise ValueError('incomplete_documentary_passage_review')
+        if document['url'] not in urls:
+            raise ValueError('documentary_passage_missing_target_evidence')
     else:
         fields(decision, {'status', 'basis', 'conditions',
                           'all_passages_covered', 'all_conditions_representable'})
@@ -285,6 +308,61 @@ class DocumentaryAttestations:
         rights_use = self._lookup_scope(
             document, {'kind': 'rights_use', **rights_scope,
                        'receipt_sha256': receipt_sha256, 'use_sha256': use_sha256}, as_of)
-        return {'edition': edition, 'rights_document': rights_document,
+        passage = self._lookup_scope(
+            document, {'kind': 'passage', 'receipt_sha256': receipt_sha256}, as_of)
+        return {'edition': edition, 'passage': passage, 'rights_document': rights_document,
                 'rights_use': rights_use, 'auto_publish': False,
                 'fresh_documentary_verification': False}
+
+    def applicability(self, receipt_sha256, document, *, target_origin,
+                      target_policy_sha256, use_sha256, as_of):
+        """Identify reusable reviews without writing or certifying a citation.
+
+        A passage review remains bound to its original linguistic receipt and
+        to the exact edition attestation it reviewed. The caller must supply
+        a freshly revalidated receipt, the actual target policy and context.
+        No result grants rights or skips the independent publication gates.
+        """
+        scopes = self.lookup(receipt_sha256, document, target_origin=target_origin,
+                             target_policy_sha256=target_policy_sha256,
+                             use_sha256=use_sha256, as_of=as_of)
+        reasons = []
+        selected = {}
+        for kind in ('edition', 'passage', 'rights_document', 'rights_use'):
+            row = scopes[kind]
+            status = row['status']
+            if status == 'missing' and kind.startswith('rights_'):
+                continue
+            if status != 'attestation_found':
+                reasons.append(kind + ':' + status)
+                continue
+            attestation = row['attestations'][0]
+            decision = attestation['entry']['decision']
+            if kind == 'passage' and decision['status'] != 'confirmed':
+                reasons.append(kind + ':' + decision['status'])
+            elif kind.startswith('rights_') and decision['status'] != 'reuse_reviewed':
+                reasons.append(kind + ':' + decision['status'])
+            else:
+                selected[kind] = attestation
+        if not any(k in selected for k in ('rights_document', 'rights_use')):
+            reasons.append('applicable_rights_missing')
+        if 'edition' in selected and 'passage' in selected:
+            if (selected['passage']['entry']['decision']['edition_attestation_sha256']
+                    != selected['edition']['attestation_sha256']):
+                reasons.append('passage:edition_attestation_mismatch')
+            metadata = selected['edition']['entry']['decision']['metadata']
+            credit = metadata['translation_credit']
+            # No new MediaWiki field and no invented credit. The reviewed
+            # edition may already represent the complete credit in an
+            # existing bibliographic field; otherwise leave it pending.
+            if credit is not None and not any(
+                    credit in (metadata[name] or '')
+                    for name in ('authors', 'article', 'work', 'publisher')):
+                reasons.append('edition:translation_credit_not_represented')
+        return {'schema': 'wikidebia-documentary-applicability-1',
+                'receipt_sha256': receipt_sha256, 'document': document,
+                'target_origin': target_origin, 'target_policy_sha256': target_policy_sha256,
+                'use_sha256': use_sha256, 'as_of': as_of,
+                'status': 'reviews_available' if not reasons else 'documentary_review_required',
+                'reasons': reasons, 'scopes': scopes,
+                'auto_publish': False, 'fresh_documentary_verification': False}
