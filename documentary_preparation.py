@@ -6,8 +6,6 @@ It can be built directly from the receipts returned by grouped_review.
 Only exact document identity is shared; passage/retention stay receipt-bound.
 """
 from collections import Counter
-import json
-
 from alignment_store import encode
 from citation_registry import fingerprint, passage_identity, require_digest
 from documentary_attestations import (
@@ -75,11 +73,17 @@ def _plan(store, request, *, as_of):
     validate_request(request)
     day = iso_date(as_of)
     docs, receipts, attestations, tasks = {}, {}, {}, {}
-    ambiguous = {}
+    ambiguous, receipt_cache = {}, {}
+
+    def receipt(key):
+        if key not in receipt_cache:
+            receipt_cache[key] = store._receipt(key)
+        return receipt_cache[key]
+
     rights = {'target_origin': request['target_origin'],
               'target_policy_sha256': request['target_policy_sha256']}
     for key in request['receipt_sha256s']:
-        entry = store._receipt(key)
+        entry = receipt(key)
         source = entry['source']['source_key']
         if source not in ambiguous:
             # Match the registry's existing conflict rule without scanning
@@ -88,7 +92,7 @@ def _plan(store, request, *, as_of):
             for (other,) in store.db.execute(
                     'SELECT entry_sha256 FROM prepared_citations_v1 WHERE source_key=?',
                     (source,)):
-                choices.add(passage_identity(store._receipt(other)))
+                choices.add(passage_identity(receipt(other)))
             ambiguous[source] = len(choices) != 1
         document = entry['target']['document']
         doc_key = fingerprint(document)
