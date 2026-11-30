@@ -117,7 +117,7 @@ def bind_occurrence(item, load_raw):
 
 
 def prepare_handoff(request, registry, retrieval, load_raw, audit, *,
-                    search_missing=True, max_payload_chars=120000, batch_size=6):
+                    search_missing=True, max_payload_chars=120000, batch_size=6, retained=None):
     request_sha = validate_request(request)
     if max_payload_chars < 1 or batch_size < 1:
         raise ValueError('invalid_translation_handoff_limits')
@@ -157,7 +157,8 @@ def prepare_handoff(request, registry, retrieval, load_raw, audit, *,
         row['citation_ref'] = ref
         row['source_key'] = case['source_key']
         state, evidence, restored = resolve_occurrence(
-            case, registry, retrieval, load_raw, audit, search_missing=search_missing)
+            case, registry, retrieval, load_raw, audit, search_missing=search_missing,
+            retained=retained)
         row.update(state=state, evidence=evidence)
         if state == REVIEWED:
             # Private exact fragments only. Never a translated/approved kit field.
@@ -279,11 +280,18 @@ def main(argv=None):
                 return 0
             request = read_json(args.request)
             validate_request(request)
+            # Old databases never need an extra cache table. Only the
+            # explicit private retain-passages command populates this cache.
+            retained = None
+            if library.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                  "AND name='retained_passages_v1'").fetchone():
+                from retained_passages import RetainedPassages
+                retained = RetainedPassages(registry)
             client = PilotClient(state/'http', budget=args.budget)
             if args.lookup_only:
                 handoff = prepare_handoff(request, registry, SimpleNamespace(client=client),
                                           fresh, audit, search_missing=False,
-                                          max_payload_chars=args.max_payload_chars)
+                                          max_payload_chars=args.max_payload_chars, retained=retained)
             else:
                 from auto_retrieve import Retrieval
                 from bibliography import load_catalog
@@ -295,7 +303,7 @@ def main(argv=None):
                         load_chapters(ROOT/'chapter-catalog.json'), work_library=library,
                         strict_link_policy=True)
                     handoff = prepare_handoff(request, registry, retrieval, fresh, audit,
-                                              max_payload_chars=args.max_payload_chars)
+                                              max_payload_chars=args.max_payload_chars, retained=retained)
             summary = aggregate(handoff)
             out = private_dir(state/'translation-handoffs'/summary['handoff_sha256'])
             path = out/'handoff.json'
