@@ -3,6 +3,8 @@
 Only transfer between trusted environments. The expected digest must arrive
 through an independently trusted channel; SHA-256 is integrity, not authorship.
 No document bodies, quotation text, HTTP caches, credentials or rights grants.
+The opt-in v2 full snapshot also carries scoped documentary attestations;
+its attestations are evidence, not grants or independently verified rights.
 The normal resolver must still rebind the source and revalidate the target.
 """
 import argparse
@@ -21,6 +23,7 @@ from translation_handoff import locked_policy, parameter_signature, validate_req
 from work_library import WorkLibrary
 
 BUNDLE = 'wikidebia-prepared-receipt-transfer-1'
+BUNDLE_WITH_ATTESTATIONS = 'wikidebia-prepared-receipt-transfer-2'
 INVENTORY = 'wikidebia-prepared-receipt-inventory-1'
 SELECTION = 'wikidebia-prepared-receipt-selection-1'
 RECEIPT = 'wikidebia-prepared-citation-receipt-1'
@@ -249,7 +252,28 @@ def known_inventory(value):
     return set(keys)
 
 
-def export_bundle(registry, *, source_keys=None, known=None, selection=None, selection_sha=None):
+def export_bundle(registry, *, source_keys=None, known=None, selection=None, selection_sha=None,
+                  include_attestations=False):
+    if include_attestations:
+        # The deployed encrypted transport is a full snapshot. Keep the old
+        # scoped/delta contract unchanged until its dependency closure is needed.
+        if any(v is not None for v in (source_keys, known, selection, selection_sha)):
+            raise ValueError('documentary_transfer_requires_full_snapshot')
+        from documentary_attestations import DocumentaryAttestations
+        store = DocumentaryAttestations(registry)
+        db = registry.db
+        if db.in_transaction:
+            raise ValueError('transfer_requires_clean_transaction')
+        db.execute('BEGIN')
+        with db:
+            rows = _stored_rows(registry)
+            attestations = store.transfer_rows(limit=MAX_ENTRIES - len(rows))
+        bundle = {'schema': BUNDLE_WITH_ATTESTATIONS, 'entries': rows,
+                  'documentary_attestations': attestations,
+                  'rights': 'unreviewed', 'auto_publish': False}
+        if len(encode(bundle).encode('utf-8')) + 1 > MAX_BYTES:
+            raise ValueError('transfer_byte_limit')
+        return bundle
     selectors = _selection_scope(selection, selection_sha)
     known = set() if known is None else known_inventory(known)
     rows = [row for row in _stored_rows(registry, source_keys, selectors=selectors)
@@ -262,9 +286,16 @@ def export_bundle(registry, *, source_keys=None, known=None, selection=None, sel
 
 def import_bundle(registry, bundle, expected_sha):
     require_digest(expected_sha)
-    fields(bundle, {'schema', 'entries', 'rights', 'auto_publish'})
+    if not isinstance(bundle, dict):
+        raise ValueError('invalid_transfer_bundle')
+    extended = bundle.get('schema') == BUNDLE_WITH_ATTESTATIONS
+    expected_fields = {'schema', 'entries', 'rights', 'auto_publish'}
+    if extended:
+        expected_fields.add('documentary_attestations')
+    fields(bundle, expected_fields)
     rows = bundle['entries']
-    if (bundle['schema'] != BUNDLE or bundle['rights'] != 'unreviewed'
+    if (bundle['schema'] not in (BUNDLE, BUNDLE_WITH_ATTESTATIONS)
+            or bundle['rights'] != 'unreviewed'
             or bundle['auto_publish'] is not False or not isinstance(rows, list)
             or len(rows) > MAX_ENTRIES):
         raise ValueError('invalid_transfer_bundle')
@@ -282,13 +313,36 @@ def import_bundle(registry, bundle, expected_sha):
         validated.append((key, source_key, encode(entry)))
     if keys != sorted(set(keys)):
         raise ValueError('noncanonical_transfer_entries')
+    attestations = []
+    if extended:
+        from documentary_attestations import DocumentaryAttestations, validate_attestation
+        attestations = bundle['documentary_attestations']
+        if (not isinstance(attestations, list)
+                or len(attestations) + len(rows) > MAX_ENTRIES):
+            raise ValueError('invalid_documentary_transfer_entries')
+        attestation_keys = []
+        origin_keys = set(keys)
+        for row in attestations:
+            fields(row, {'attestation_sha256', 'entry'})
+            key, value = row['attestation_sha256'], row['entry']
+            require_digest(key)
+            validate_attestation(value)
+            if fingerprint(value) != key:
+                raise ValueError('documentary_transfer_digest_mismatch')
+            if value['origin_receipt_sha256'] not in origin_keys:
+                raise ValueError('documentary_transfer_missing_origin')
+            attestation_keys.append(key)
+        if attestation_keys != sorted(set(attestation_keys)):
+            raise ValueError('noncanonical_documentary_transfer_entries')
     # Preserve every competing review. Never overwrite or select a winner.
     # BEGIN IMMEDIATE makes the entire import and conflict report atomic.
     db = registry.db
     if db.in_transaction:
         raise ValueError('transfer_requires_clean_transaction')
+    store = DocumentaryAttestations(registry) if extended else None
     db.execute('BEGIN IMMEDIATE')
     inserted = 0
+    attestations_inserted = 0
     try:
         for key, source_key, raw in validated:
             found = db.execute('SELECT source_key,entry FROM prepared_citations_v1 WHERE entry_sha256=?',
@@ -299,6 +353,10 @@ def import_bundle(registry, bundle, expected_sha):
                 continue
             db.execute('INSERT INTO prepared_citations_v1 VALUES (?,?,?)', (key, source_key, raw))
             inserted += 1
+        if extended:
+            for row in attestations:
+                _, added = store.record_in_transaction(row['entry'])
+                attestations_inserted += int(added)
         groups = defaultdict(set)
         for row in _stored_rows(registry, affected):
             entry = row['entry']
@@ -308,10 +366,15 @@ def import_bundle(registry, bundle, expected_sha):
     except BaseException:
         db.rollback()
         raise
-    return {'bundle_sha256': expected_sha, 'entries': len(rows), 'inserted': inserted,
-            'already_present': len(rows) - inserted, 'conflicting_sources': conflicts,
-            'rights': 'unreviewed', 'auto_publish': False,
-            'fresh_documentary_verification': False}
+    result = {'bundle_sha256': expected_sha, 'entries': len(rows), 'inserted': inserted,
+              'already_present': len(rows) - inserted, 'conflicting_sources': conflicts,
+              'rights': 'unreviewed', 'auto_publish': False,
+              'fresh_documentary_verification': False}
+    if extended:
+        result.update(attestations=len(attestations),
+                      attestations_inserted=attestations_inserted,
+                      attestations_already_present=len(attestations) - attestations_inserted)
+    return result
 
 
 def read_private_json(path):
@@ -349,6 +412,8 @@ def main(argv=None):
         s.add_argument('--selection-sha256')
         if command == 'export':
             s.add_argument('--known-inventory', type=Path)
+            s.add_argument('--include-attestations', action='store_true',
+                           help='opt-in full v2 snapshot; no scoped or delta export')
     s = sub.add_parser('import')
     s.add_argument('--bundle', type=Path, required=True)
     s.add_argument('--sha256', required=True)
@@ -388,12 +453,15 @@ def main(argv=None):
                 else:
                     known = read_private_json(args.known_inventory) if args.known_inventory else None
                     value = export_bundle(registry, source_keys=args.source_key, known=known,
-                                          selection=selection, selection_sha=selection_sha)
+                                          selection=selection, selection_sha=selection_sha,
+                                          include_attestations=args.include_attestations)
                     count = len(value['entries'])
                 out = private_dir(args.out.parent) / args.out.name
                 write_private(out, value)
                 result = {'sha256': fingerprint(value), 'entries': count,
                           'bytes': out.stat().st_size, 'rights': 'unreviewed', 'auto_publish': False}
+                if value.get('schema') == BUNDLE_WITH_ATTESTATIONS:
+                    result['attestations'] = len(value['documentary_attestations'])
             print(json.dumps(result, sort_keys=True))
     return 0
 
