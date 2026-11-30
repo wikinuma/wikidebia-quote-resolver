@@ -42,9 +42,9 @@ def validate_fragments(entry, fragments):
 class RetainedPassages:
     def __init__(self, registry):
         self.db = registry.db
-        self.reviews = DocumentaryAttestations(registry)
         if self.db.in_transaction:
             raise ValueError('retained_passages_requires_clean_transaction')
+        self.reviews = DocumentaryAttestations(registry)
         with self.db:
             self.db.execute('CREATE TABLE IF NOT EXISTS ' + TABLE +
                             ' (receipt_sha256 TEXT PRIMARY KEY, retention_sha256 TEXT NOT NULL,'
