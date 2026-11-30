@@ -147,8 +147,14 @@ déduction de droits ni reprise rétrospective. La requête porte le schéma
 `wikidebia-documentary-query-1`, `target_origin`,
 `target_policy_sha256` et `items`, avec pour chaque occurrence un
 `id`, `receipt_sha256`, le `document` exact et `use_sha256`.
-Le résultat contient les décisions applicables ou motifs d'abstention
-et les reçus d'origine des attestations, dédupliqués par empreinte.
+Le résultat contient les décisions applicables ou motifs d'abstention,
+une table d'attestations et une table de reçus d'origine, dédupliquées
+par empreinte dans le lot. Chaque portée référence les attestations par
+`attestation_sha256s`. Pour une occurrence dont les revues sont disponibles,
+`projected_metadata` assemble exclusivement les valeurs attestées de
+l'édition et du passage (page/localisation) ; sinon cette valeur est nulle.
+Cette projection est consultative et doit être recalculée dans le kit et
+le validateur. Aucune citation n'est verrouillée ici.
 La commande fixe la date de consultation au jour UTC courant. Les
 empreintes du contexte et de la politique doivent être fournies par un
 consommateur de confiance ; ce module n'en invente pas la teneur.
