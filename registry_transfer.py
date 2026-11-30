@@ -2,9 +2,10 @@
 
 Only transfer between trusted environments. The expected digest must arrive
 through an independently trusted channel; SHA-256 is integrity, not authorship.
-No document bodies, quotation text, HTTP caches, credentials or rights grants.
-The opt-in v2 full snapshot also carries scoped documentary attestations;
-its attestations are evidence, not grants or independently verified rights.
+No document bodies, HTTP caches, credentials or rights grants. The v1 and
+v2 formats contain no quotation text. The opt-in v3 full snapshot includes
+only exact selected fragments with explicit retention and encrypted-transfer
+permission, together with their original receipts and scoped attestations.
 The normal resolver must still rebind the source and revalidate the target.
 """
 import argparse
@@ -24,6 +25,7 @@ from work_library import WorkLibrary
 
 BUNDLE = 'wikidebia-prepared-receipt-transfer-1'
 BUNDLE_WITH_ATTESTATIONS = 'wikidebia-prepared-receipt-transfer-2'
+BUNDLE_WITH_RETAINED_PASSAGES = 'wikidebia-prepared-receipt-transfer-3'
 INVENTORY = 'wikidebia-prepared-receipt-inventory-1'
 SELECTION = 'wikidebia-prepared-receipt-selection-1'
 RECEIPT = 'wikidebia-prepared-citation-receipt-1'
@@ -253,7 +255,9 @@ def known_inventory(value):
 
 
 def export_bundle(registry, *, source_keys=None, known=None, selection=None, selection_sha=None,
-                  include_attestations=False):
+                  include_attestations=False, include_retained_passages=False):
+    if include_retained_passages:
+        include_attestations = True
     if include_attestations:
         # The deployed encrypted transport is a full snapshot. Keep the old
         # scoped/delta contract unchanged until its dependency closure is needed.
@@ -264,13 +268,21 @@ def export_bundle(registry, *, source_keys=None, known=None, selection=None, sel
         if db.in_transaction:
             raise ValueError('transfer_requires_clean_transaction')
         store = DocumentaryAttestations(registry)
+        if include_retained_passages:
+            from retained_passages import RetainedPassages, utc_day
+            retained = RetainedPassages(registry)
         db.execute('BEGIN')
         with db:
             rows = _stored_rows(registry)
             attestations = store.transfer_rows(limit=MAX_ENTRIES - len(rows))
+            fragments = (retained.transfer_rows(
+                limit=MAX_ENTRIES - len(rows) - len(attestations), as_of=utc_day())
+                if include_retained_passages else None)
         bundle = {'schema': BUNDLE_WITH_ATTESTATIONS, 'entries': rows,
                   'documentary_attestations': attestations,
                   'rights': 'unreviewed', 'auto_publish': False}
+        if include_retained_passages:
+            bundle.update(schema=BUNDLE_WITH_RETAINED_PASSAGES, retained_passages=fragments)
         if len(encode(bundle).encode('utf-8')) + 1 > MAX_BYTES:
             raise ValueError('transfer_byte_limit')
         return bundle
@@ -284,17 +296,22 @@ def export_bundle(registry, *, source_keys=None, known=None, selection=None, sel
     return bundle
 
 
-def import_bundle(registry, bundle, expected_sha):
+def import_bundle(registry, bundle, expected_sha, *, allow_retained_passages=False):
     require_digest(expected_sha)
     if not isinstance(bundle, dict):
         raise ValueError('invalid_transfer_bundle')
-    extended = bundle.get('schema') == BUNDLE_WITH_ATTESTATIONS
+    with_text = bundle.get('schema') == BUNDLE_WITH_RETAINED_PASSAGES
+    if with_text and not allow_retained_passages:
+        raise ValueError('retained_transfer_requires_explicit_opt_in')
+    extended = bundle.get('schema') in (BUNDLE_WITH_ATTESTATIONS, BUNDLE_WITH_RETAINED_PASSAGES)
     expected_fields = {'schema', 'entries', 'rights', 'auto_publish'}
     if extended:
         expected_fields.add('documentary_attestations')
+    if with_text:
+        expected_fields.add('retained_passages')
     fields(bundle, expected_fields)
     rows = bundle['entries']
-    if (bundle['schema'] not in (BUNDLE, BUNDLE_WITH_ATTESTATIONS)
+    if (bundle['schema'] not in (BUNDLE, BUNDLE_WITH_ATTESTATIONS, BUNDLE_WITH_RETAINED_PASSAGES)
             or bundle['rights'] != 'unreviewed'
             or bundle['auto_publish'] is not False or not isinstance(rows, list)
             or len(rows) > MAX_ENTRIES):
@@ -334,15 +351,54 @@ def import_bundle(registry, bundle, expected_sha):
             attestation_keys.append(key)
         if attestation_keys != sorted(set(attestation_keys)):
             raise ValueError('noncanonical_documentary_transfer_entries')
+    retained_rows = []
+    if with_text:
+        from retained_passages import RetainedPassages, utc_day, validate_fragments
+        day = utc_day()
+        retained_rows = bundle['retained_passages']
+        if (not isinstance(retained_rows, list)
+                or len(rows) + len(attestations) + len(retained_rows) > MAX_ENTRIES):
+            raise ValueError('invalid_retained_transfer_entries')
+        origins = {row['entry_sha256']: row['entry'] for row in rows}
+        permissions = defaultdict(list)
+        for row in attestations:
+            entry = row['entry']
+            if entry['scope']['kind'] == 'retention':
+                permissions[entry['origin_receipt_sha256']].append(row)
+        retained_keys = []
+        for row in retained_rows:
+            fields(row, {'receipt_sha256', 'retention_sha256', 'fragments'})
+            receipt = require_digest(row['receipt_sha256'])
+            retention = require_digest(row['retention_sha256'])
+            candidates = permissions.get(receipt, [])
+            if receipt not in origins or len(candidates) != 1:
+                raise ValueError('retained_transfer_permission_required')
+            permission = candidates[0]
+            entry = permission['entry']
+            decision, review = entry['decision'], entry['review']
+            if (permission['attestation_sha256'] != retention
+                    or entry['document'] != origins[receipt]['target']['document']
+                    or review['valid_until'] is not None or review['reviewed_on'] > day
+                    or decision['status'] != 'retention_reviewed'
+                    or decision['local_storage_allowed'] is not True
+                    or decision['encrypted_transfer_allowed'] is not True
+                    or decision['conditions_satisfied'] is not True):
+                raise ValueError('retained_transfer_permission_required')
+            validate_fragments(origins[receipt], row['fragments'])
+            retained_keys.append(receipt)
+        if retained_keys != sorted(set(retained_keys)):
+            raise ValueError('noncanonical_retained_transfer_entries')
     # Preserve every competing review. Never overwrite or select a winner.
     # BEGIN IMMEDIATE makes the entire import and conflict report atomic.
     db = registry.db
     if db.in_transaction:
         raise ValueError('transfer_requires_clean_transaction')
     store = DocumentaryAttestations(registry) if extended else None
+    retained = RetainedPassages(registry) if with_text else None
     db.execute('BEGIN IMMEDIATE')
     inserted = 0
     attestations_inserted = 0
+    retained_inserted = retained_skipped = 0
     try:
         for key, source_key, raw in validated:
             found = db.execute('SELECT source_key,entry FROM prepared_citations_v1 WHERE entry_sha256=?',
@@ -357,6 +413,15 @@ def import_bundle(registry, bundle, expected_sha):
             for row in attestations:
                 _, added = store.record_in_transaction(row['entry'])
                 attestations_inserted += int(added)
+        if with_text:
+            for row in retained_rows:
+                # Incoming permissions are structurally valid, but another
+                # review in the destination may forbid storing their text.
+                # Do not roll back negative evidence imported in this batch.
+                if retained.permission(row['receipt_sha256'], as_of=day, transfer=True) != row['retention_sha256']:
+                    retained_skipped += 1
+                    continue
+                retained_inserted += retained.record_in_transaction(row, as_of=day, transfer=True)
         groups = defaultdict(set)
         for row in _stored_rows(registry, affected):
             entry = row['entry']
@@ -374,6 +439,10 @@ def import_bundle(registry, bundle, expected_sha):
         result.update(attestations=len(attestations),
                       attestations_inserted=attestations_inserted,
                       attestations_already_present=len(attestations) - attestations_inserted)
+    if with_text:
+        result.update(retained_passages=len(retained_rows), retained_inserted=retained_inserted,
+                      retained_already_present=len(retained_rows) - retained_inserted - retained_skipped,
+                      retained_skipped=retained_skipped)
     return result
 
 
@@ -414,9 +483,12 @@ def main(argv=None):
             s.add_argument('--known-inventory', type=Path)
             s.add_argument('--include-attestations', action='store_true',
                            help='opt-in full v2 snapshot; no scoped or delta export')
+            s.add_argument('--include-retained-passages', action='store_true',
+                           help='opt-in private v3 snapshot; only explicitly transferable fragments')
     s = sub.add_parser('import')
     s.add_argument('--bundle', type=Path, required=True)
     s.add_argument('--sha256', required=True)
+    s.add_argument('--allow-retained-passages', action='store_true')
     s = sub.add_parser('record-attestations')
     s.add_argument('--batch', type=Path, required=True)
     s.add_argument('--sha256', required=True)
@@ -455,7 +527,8 @@ def main(argv=None):
         with WorkLibrary(state / 'works.sqlite3') as library:
             registry = CitationRegistry(library.db)
             if args.command == 'import':
-                result = import_bundle(registry, read_private_json(args.bundle), args.sha256)
+                result = import_bundle(registry, read_private_json(args.bundle), args.sha256,
+                                       allow_retained_passages=args.allow_retained_passages)
             elif args.command == 'retain-passages':
                 from retained_passages import RetainedPassages
                 result = RetainedPassages(registry).record_many(
@@ -484,14 +557,17 @@ def main(argv=None):
                     known = read_private_json(args.known_inventory) if args.known_inventory else None
                     value = export_bundle(registry, source_keys=args.source_key, known=known,
                                           selection=selection, selection_sha=selection_sha,
-                                          include_attestations=args.include_attestations)
+                                          include_attestations=args.include_attestations,
+                                          include_retained_passages=args.include_retained_passages)
                     count = len(value['entries'])
                 out = private_dir(args.out.parent) / args.out.name
                 write_private(out, value)
                 result = {'sha256': fingerprint(value), 'entries': count,
                           'bytes': out.stat().st_size, 'rights': 'unreviewed', 'auto_publish': False}
-                if value.get('schema') == BUNDLE_WITH_ATTESTATIONS:
+                if value.get('schema') in (BUNDLE_WITH_ATTESTATIONS, BUNDLE_WITH_RETAINED_PASSAGES):
                     result['attestations'] = len(value['documentary_attestations'])
+                if value.get('schema') == BUNDLE_WITH_RETAINED_PASSAGES:
+                    result['retained_passages'] = len(value['retained_passages'])
             print(json.dumps(result, sort_keys=True))
     return 0
 
