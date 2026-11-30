@@ -5,10 +5,11 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from alignment_store import document_identity
-from citation_registry import CitationRegistry
+from citation_registry import CitationRegistry, fingerprint
 from documentary_attestations import (
     COMMON_EDITION_FIELDS, SCHEMA, DocumentaryAttestations, validate_attestation,
 )
+from registry_transfer import BUNDLE, BUNDLE_WITH_ATTESTATIONS, export_bundle, import_bundle
 from test_citation_registry import RAW, QUOTE, ENGLISH, candidate, document, ref, review
 from work_library import WorkLibrary
 
@@ -177,6 +178,101 @@ class DocumentaryAttestationsTests(unittest.TestCase):
             self.lib.db.execute("UPDATE documentary_attestations_v1 SET entry='{}'")
         with self.assertRaises(ValueError):
             self.lookup()
+
+
+    def destination(self):
+        lib = WorkLibrary(self.path.parent / 'destination.sqlite3')
+        self.addCleanup(lib.db.close)
+        return CitationRegistry(lib.db)
+
+    def test_extended_snapshot_roundtrip_and_legacy_default(self):
+        legacy = export_bundle(self.registry)
+        self.assertEqual(legacy['schema'], BUNDLE)
+        self.store.record(self.edition())
+        self.store.record(self.rights())
+        denied = self.rights(per_use=True)
+        denied['decision'].update(status='denied', basis=None,
+                                  all_conditions_representable=False)
+        self.store.record(denied)
+        self.assertEqual(export_bundle(self.registry), legacy)
+        bundle = export_bundle(self.registry, include_attestations=True)
+        self.assertEqual(bundle['schema'], BUNDLE_WITH_ATTESTATIONS)
+        self.assertEqual(bundle['entries'], legacy['entries'])
+        self.assertEqual(len(bundle['documentary_attestations']), 3)
+        self.assertNotIn(QUOTE, repr(bundle))
+        self.assertNotIn(ENGLISH, repr(bundle))
+        dest = self.destination()
+        result = import_bundle(dest, bundle, fingerprint(bundle))
+        self.assertEqual((result['inserted'], result['attestations_inserted']), (2, 3))
+        self.assertFalse(result['auto_publish'])
+        self.assertFalse(result['fresh_documentary_verification'])
+        self.assertEqual(export_bundle(dest, include_attestations=True), bundle)
+        repeated = import_bundle(dest, bundle, fingerprint(bundle))
+        self.assertEqual((repeated['inserted'], repeated['attestations_inserted']), (0, 0))
+        self.assertEqual(repeated['attestations_already_present'], 3)
+        self.store = DocumentaryAttestations(dest)
+        self.assertEqual(self.lookup()['rights_use']['attestations'][0]['entry']['decision']['status'],
+                         'denied')
+        self.assertEqual(self.lookup(self.b)['edition']['status'], 'attestation_found')
+        # A later legacy snapshot does not erase any attestation.
+        import_bundle(dest, legacy, fingerprint(legacy))
+        self.assertEqual(export_bundle(dest, include_attestations=True), bundle)
+
+    def test_extended_snapshot_requires_origin_and_canonical_rows(self):
+        self.store.record(self.edition())
+        bundle = export_bundle(self.registry, include_attestations=True)
+        dest = self.destination()
+        mutations = []
+        missing = deepcopy(bundle)
+        missing['entries'] = [r for r in missing['entries'] if r['entry_sha256'] != self.a]
+        mutations.append(missing)
+        duplicate = deepcopy(bundle)
+        duplicate['documentary_attestations'] *= 2
+        mutations.append(duplicate)
+        forged = deepcopy(bundle)
+        forged['documentary_attestations'][0]['entry']['review']['note'] = 'Changed note'
+        mutations.append(forged)
+        wrong_doc = deepcopy(bundle)
+        row = wrong_doc['documentary_attestations'][0]
+        row['entry']['document']['body_sha256'] = 'e' * 64
+        row['attestation_sha256'] = fingerprint(row['entry'])
+        mutations.append(wrong_doc)
+        for bad in mutations:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                import_bundle(dest, bad, fingerprint(bad))
+            self.assertEqual(export_bundle(dest)['entries'], [])
+            self.assertEqual(export_bundle(dest, include_attestations=True)
+                             ['documentary_attestations'], [])
+        with self.assertRaises(ValueError):
+            import_bundle(dest, bundle, '0' * 64)
+
+    def test_extended_transfer_preserves_local_competing_attestations(self):
+        original = self.edition()
+        self.store.record(original)
+        bundle = export_bundle(self.registry, include_attestations=True)
+        dest = self.destination()
+        legacy = export_bundle(self.registry)
+        import_bundle(dest, legacy, fingerprint(legacy))
+        local = DocumentaryAttestations(dest)
+        changed = deepcopy(original)
+        changed['decision']['metadata']['work'] = 'Another test edition'
+        local.record(changed)
+        import_bundle(dest, bundle, fingerprint(bundle))
+        self.store = local
+        result = self.lookup()['edition']
+        self.assertEqual(result['status'], 'competing_attestations')
+        self.assertEqual(len(result['attestations']), 2)
+
+    def test_extended_export_rejects_partial_scope_or_corrupt_attestation(self):
+        self.store.record(self.edition())
+        for scope in ({'source_keys': []}, {'known': {}}, {'selection': {}}):
+            with self.assertRaises(ValueError):
+                export_bundle(self.registry, include_attestations=True, **scope)
+        with self.lib.db:
+            self.lib.db.execute("UPDATE documentary_attestations_v1 SET entry='{}'")
+        with self.assertRaises(ValueError):
+            export_bundle(self.registry, include_attestations=True)
+        self.assertEqual(len(export_bundle(self.registry)['entries']), 2)
 
 
 if __name__ == '__main__':
