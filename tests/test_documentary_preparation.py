@@ -101,13 +101,15 @@ class DocumentaryPreparationTests(unittest.TestCase):
     def test_thirty_new_receipts_four_documents_shared_reviews_once(self):
         docs = [document(url='https://www.marxists.org/archive/test/' + str(i) + '.htm')
                 for i in range(4)]
-        rows = [self.save('Distinct French test ' + str(i), docs[i % 4]) for i in range(30)]
+        rows = [self.save('Distinct French test ' + str(i), docs[i % 4], span=[i, i+10]) for i in range(30)]
         # An unrelated previously stored receipt must not enter the plan.
         result = {'recorded': 30, 'receipts': rows, 'auto_publish': False, 'rights': 'unreviewed'}
         keys = receipt_keys([result, result])
         self.assertEqual(len(keys), 30)
-        with patch.object(self.store, '_lookup_scope', wraps=self.store._lookup_scope):
+        with patch.object(DocumentaryAttestations, '_lookup_scope', autospec=True,
+                          side_effect=DocumentaryAttestations._lookup_scope) as lookups:
             plan = self.plan(rows)
+            self.assertEqual(lookups.call_count, 38)
         summary = summarize(plan)
         self.assertEqual(summary['documents'], 4)
         self.assertEqual(summary['missing_by_kind'], {'edition': 4, 'rights_document': 4, 'passage': 30})
