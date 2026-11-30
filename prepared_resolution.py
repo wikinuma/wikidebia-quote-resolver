@@ -29,7 +29,8 @@ def classify(row, events=()):
     return INSUFFICIENT
 
 
-def resolve_occurrence(case, registry, retrieval, load_raw, audit, *, search_missing=True, retained=None):
+def resolve_occurrence(case, registry, retrieval, load_raw, audit, *, search_missing=True, retained=None,
+                       exact_misses_only=False):
     """Return (state, metadata-only evidence, private reconstructed passage).
 
     Revalidate the complete source identity and the stored target before reuse.
@@ -57,7 +58,7 @@ def resolve_occurrence(case, registry, retrieval, load_raw, audit, *, search_mis
                     'publication': audit.publication.get(('en', url), {}),
                     'rights': 'unreviewed'}
                 return REVIEWED, evidence, restored
-        if not search_missing:
+        if not search_missing or (exact_misses_only and found['status'] != 'miss'):
             if found['status'] == 'reviewed_receipt_found':
                 return RETRY, {'reason': 'stored_passage_not_revalidated'}, None
             return INSUFFICIENT, {'reason': 'prepared_receipt_not_found_search_not_run'}, None
