@@ -215,7 +215,32 @@ non autorisé ou altéré est reconstruit exclusivement depuis le document
 vérifié; un document divergent reste bloquant. Aucun assouplissement de la
 revalidation fraîche, du contrat de handoff ou des contrôles de publication.
 Les exports v1 et v2 demeurent sans texte, même si une autorisation de
-transfert a été enregistrée. Le transfert chiffré des fragments eux-mêmes
-reste à raccorder; ne pas inventer une compatibilité avec l'ancien format.
+transfert a été enregistrée. Le nouveau v3, explicitement optionnel,
+est un instantané complet des reçus et attestations, augmenté uniquement
+des fragments dont le transfert chiffré est autorisé.
+
+    python registry_transfer.py --state "$STATE" export --include-retained-passages --out "$PRIVATE/receipts-v3.json"
+    python registry_transfer.py --state "$STATE" import --allow-retained-passages --bundle "$PRIVATE/receipts-v3.json" --sha256 "$BUNDLE_SHA"
+
+Ces commandes sont les primitives privées destinées au transport AES-GCM
+existant; ne pas déposer le JSON déchiffré sur un serveur public, dans Git
+ou dans un ZIP de revue. L'option d'import est obligatoire. L'export V3
+porte le schéma `wikidebia-prepared-receipt-transfer-3` et la liste
+`retained_passages` dans l'ordre canonique des reçus. Le transfert ne
+comprend jamais le document intégral ni les fragments non sélectionnés.
+L'export V1, les exports sélectifs/delta et V2 restent inchangés.
+Le client doit vérifier l'intégrité et la provenance authentifiée du lot.
+
+L'import vérifie d'abord la cohérence de chaque autorisation de transfert
+dans le lot lui-même, puis fusionne les reçus et toutes les attestations
+dans la transaction existante. Une décision locale contraire ou concurrente
+empêche l'insertion du texte correspondant sans annuler la conservation
+des nouvelles preuves négatives. Une nouvelle décision contraire supprime
+le texte de la table logique; rejouer un instantané ancien ne peut pas le
+rétablir. Les compteurs `retained_passages`, `retained_inserted`,
+`retained_already_present` et `retained_skipped` ne contiennent aucun texte.
+Les copies anciennes de l'instantané ou de la base ne sont pas garanties
+effacées. Le cache n'autorise jamais à sauter la revalidation fraîche du
+document ni à considérer une citation comme publiable.
 Aucune opération sur la campagne historique ni aucun droit réel ne sont
 attestés par les tests synthétiques.
