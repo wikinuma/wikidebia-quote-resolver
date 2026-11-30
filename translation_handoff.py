@@ -5,6 +5,7 @@ used by the anticipatory campaign. A handoff does not change the kit's
 translation review, its source lock, or its publication state.
 """
 from collections import Counter
+from contextlib import contextmanager
 from types import SimpleNamespace
 import argparse
 import fcntl
@@ -29,6 +30,7 @@ from work_library import WorkLibrary
 
 REQUEST = 'wikidebia-translation-citation-request-1'
 HANDOFF = 'wikidebia-translation-citation-handoff-1'
+WAVE = 'wikidebia-translation-handoff-wave-1'
 ITEM_FIELDS = {'id', 'wiki_title', 'revision', 'source_template', 'source_parameters'}
 MAX_ITEMS = 200
 
@@ -117,7 +119,8 @@ def bind_occurrence(item, load_raw):
 
 
 def prepare_handoff(request, registry, retrieval, load_raw, audit, *,
-                    search_missing=True, max_payload_chars=120000, batch_size=6, retained=None):
+                    search_missing=True, max_payload_chars=120000, batch_size=6, retained=None,
+                    exact_misses_only=False):
     request_sha = validate_request(request)
     if max_payload_chars < 1 or batch_size < 1:
         raise ValueError('invalid_translation_handoff_limits')
@@ -158,7 +161,7 @@ def prepare_handoff(request, registry, retrieval, load_raw, audit, *,
         row['source_key'] = case['source_key']
         state, evidence, restored = resolve_occurrence(
             case, registry, retrieval, load_raw, audit, search_missing=search_missing,
-            retained=retained)
+            retained=retained, exact_misses_only=exact_misses_only)
         row.update(state=state, evidence=evidence)
         if state == REVIEWED:
             # Private exact fragments only. Never a translated/approved kit field.
@@ -210,6 +213,88 @@ def prepare_handoff(request, registry, retrieval, load_raw, audit, *,
             'rights': 'unreviewed', 'auto_publish': False}
 
 
+
+def prepare_wave(requests, registry, load_raw, audit, client, open_retrieval, persist, *,
+                 lookup_only, max_payload_chars=120000, retained=None):
+    """One Work, one bounded fresh audit, unchanged per-request handoffs.
+
+    All receipt lookups precede any retrieval. Only exact misses can enter
+    the second phase; failures, conflicts and non-MIA rows stay untouched.
+    The existing fresh loader/auditor are shared only within this process.
+    No persistent cache or fresh-proof lifetime is introduced.
+    """
+    if not isinstance(requests, list) or not requests:
+        raise ValueError('empty_translation_wave')
+    lock = requests[0]['source_lock_sha256']
+    ids = set()
+    for request in requests:
+        validate_request(request)
+        selected = {row['id'] for row in request['items']}
+        if not selected or ids & selected or request['source_lock_sha256'] != lock:
+            raise ValueError('translation_wave_request_scope_mismatch')
+        ids.update(selected)
+    wave = {'schema': WAVE, 'source_lock_sha256': lock, 'lookup': [], 'search': [],
+            'rights': 'unreviewed', 'auto_publish': False}
+    followups = []
+    seen_pinned = set()
+
+    def run(request, retrieval, search):
+        # Preserve the previous shared-budget fail-closed boundary between
+        # requests. Within a request the existing retry states still apply.
+        if audit.client.requests >= audit.client.budget or (search and client.requests >= client.budget):
+            raise ValueError('resolver_work_budget_exhausted')
+        a, r = audit.client.requests, client.requests
+        handoff = prepare_handoff(request, registry, retrieval, load_raw, audit,
+                                  search_missing=search, retained=retained,
+                                  exact_misses_only=True, max_payload_chars=max_payload_chars)
+        if not search:
+            for row in handoff['rows']:
+                ref = row.get('citation_ref')
+                if ref is not None:
+                    key = (ref['revision'], ref['template_index'])
+                    if key in seen_pinned:
+                        raise ValueError('translation_wave_duplicate_pinned_occurrence')
+                    seen_pinned.add(key)
+        summary = persist(handoff)
+        summary.update(fresh_audit_requests=audit.client.requests-a,
+                       retrieval_requests=client.requests-r)
+        wave['search' if search else 'lookup'].append(summary)
+        return handoff
+
+    lookup = SimpleNamespace(client=client)
+    for request in requests:
+        handoff = run(request, lookup, False)
+        missing = {row['id'] for row in handoff['rows']
+                   if row['state'] == INSUFFICIENT and
+                   row.get('evidence', {}).get('reason') == 'prepared_receipt_not_found_search_not_run'}
+        if missing and not lookup_only:
+            followups.append({**request, 'items': [row for row in request['items'] if row['id'] in missing]})
+    if followups:
+        # No search data/index opening at all when every receipt was found.
+        with open_retrieval() as retrieval:
+            for request in followups:
+                run(request, retrieval, True)
+    return wave
+
+
+def persist_handoff(state, handoff):
+    summary = aggregate(handoff)
+    out = private_dir(state/'translation-handoffs'/summary['handoff_sha256'])
+    path = out/'handoff.json'
+    if path.is_symlink():
+        raise ValueError('stored_translation_handoff_changed')
+    if path.exists():
+        if (not path.is_file() or path.stat().st_mode & 0o077
+                or fingerprint(read_json(path)) != summary['handoff_sha256']):
+            raise ValueError('stored_translation_handoff_changed')
+    else:
+        write_private(path, handoff)
+    if handoff['packets']:
+        pairs = [(p['packet_sha256'], p['packet']) for p in handoff['packets']]
+        write_bundle(out/'review.zip', pairs, handoff['request_sha256'])
+    return summary
+
+
 def apply_handoff_reply(handoff, expected_sha, reply, registry, load_raw, audit):
     """Apply through the shared exact-evidence receipt path, never a kit lock."""
     if (not valid_digest(expected_sha) or fingerprint(handoff) != expected_sha
@@ -255,6 +340,13 @@ def main(argv=None):
     prep.add_argument('--budget', type=int, default=300)
     prep.add_argument('--max-pages', type=int, default=64)
     prep.add_argument('--max-payload-chars', type=int, default=120000)
+    wave = sub.add_parser('prepare-wave')
+    wave.add_argument('--request', type=Path, required=True, action='append')
+    wave.add_argument('--out', type=Path, required=True)
+    wave.add_argument('--lookup-only', action='store_true')
+    wave.add_argument('--budget', type=int, default=300)
+    wave.add_argument('--max-pages', type=int, default=64)
+    wave.add_argument('--max-payload-chars', type=int, default=120000)
     apply = sub.add_parser('apply')
     apply.add_argument('--handoff-sha', required=True)
     apply.add_argument('--reply', type=Path, required=True)
@@ -287,8 +379,11 @@ def main(argv=None):
                         registry, receipt_keys([result]), state/'outgoing', options)
                 print(json.dumps(result, sort_keys=True))
                 return 0
-            request = read_json(args.request)
-            validate_request(request)
+            if args.command == 'prepare':
+                request = read_json(args.request)
+                validate_request(request)
+            else:
+                requests = [read_json(path) for path in args.request]
             # Old databases never need an extra cache table. Only the
             # explicit private retain-passages command populates this cache.
             retained = None
@@ -297,33 +392,36 @@ def main(argv=None):
                 from retained_passages import RetainedPassages
                 retained = RetainedPassages(registry)
             client = PilotClient(state/'http', budget=args.budget)
-            if args.lookup_only:
-                handoff = prepare_handoff(request, registry, SimpleNamespace(client=client),
-                                          fresh, audit, search_missing=False,
-                                          max_payload_chars=args.max_payload_chars, retained=retained)
-            else:
+            @contextmanager
+            def open_retrieval():
                 from auto_retrieve import Retrieval
                 from bibliography import load_catalog
                 from chapter_routes import load_chapters
                 from wikirouge_incremental import open_current
                 with open_current() as index:
-                    retrieval = Retrieval(client, args.max_pages,
+                    yield Retrieval(client, args.max_pages,
                         load_catalog(ROOT/'bibliographic-catalog.json'), index, True,
                         load_chapters(ROOT/'chapter-catalog.json'), work_library=library,
                         strict_link_policy=True)
+            if args.command == 'prepare-wave':
+                result = prepare_wave(requests, registry, fresh, audit, client, open_retrieval,
+                                      lambda handoff: persist_handoff(state, handoff),
+                                      lookup_only=args.lookup_only,
+                                      max_payload_chars=args.max_payload_chars, retained=retained)
+                out = private_dir(args.out.parent) / args.out.name
+                write_private(out, result)
+                print(json.dumps({'wave_sha256': fingerprint(result), 'rights': 'unreviewed',
+                                  'auto_publish': False}, sort_keys=True))
+                return 0
+            if args.lookup_only:
+                handoff = prepare_handoff(request, registry, SimpleNamespace(client=client),
+                                          fresh, audit, search_missing=False,
+                                          max_payload_chars=args.max_payload_chars, retained=retained)
+            else:
+                with open_retrieval() as retrieval:
                     handoff = prepare_handoff(request, registry, retrieval, fresh, audit,
                                               max_payload_chars=args.max_payload_chars, retained=retained)
-            summary = aggregate(handoff)
-            out = private_dir(state/'translation-handoffs'/summary['handoff_sha256'])
-            path = out/'handoff.json'
-            if path.exists():
-                if fingerprint(read_json(path)) != summary['handoff_sha256']:
-                    raise ValueError('stored_translation_handoff_changed')
-            else:
-                write_private(path, handoff)
-            if handoff['packets']:
-                pairs = [(p['packet_sha256'], p['packet']) for p in handoff['packets']]
-                write_bundle(out/'review.zip', pairs, handoff['request_sha256'])
+            summary = persist_handoff(state, handoff)
             print(json.dumps({**summary, 'fresh_audit_requests': audit.client.requests,
                               'retrieval_requests': client.requests}, sort_keys=True))
     return 0
