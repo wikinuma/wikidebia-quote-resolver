@@ -29,7 +29,7 @@ def classify(row, events=()):
     return INSUFFICIENT
 
 
-def resolve_occurrence(case, registry, retrieval, load_raw, audit, *, search_missing=True):
+def resolve_occurrence(case, registry, retrieval, load_raw, audit, *, search_missing=True, retained=None):
     """Return (state, metadata-only evidence, private reconstructed passage).
 
     Revalidate the complete source identity and the stored target before reuse.
@@ -49,7 +49,7 @@ def resolve_occurrence(case, registry, retrieval, load_raw, audit, *, search_mis
         if found['status'] == 'reviewed_receipt_found':
             url = found['receipt']['target']['document']['url']
             doc = audit.document(url, 'en')
-            restored = registry.reconstruct(raw, ref, doc)
+            restored = registry.reconstruct(raw, ref, doc, retained=retained)
             if restored['status'] == 'reviewed_passage_reconstructed':
                 evidence = {
                     'origin': 'revalidated_existing_receipt',
