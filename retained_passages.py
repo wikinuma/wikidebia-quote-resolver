@@ -71,6 +71,25 @@ class RetainedPassages:
             return None
         return row['attestation_sha256']
 
+    def record_in_transaction(self, row, *, as_of, transfer=False):
+        """Insert under caller's transaction, after current permission check."""
+        if not self.db.in_transaction:
+            raise ValueError('retained_passages_transaction_required')
+        fields(row, {'receipt_sha256', 'retention_sha256', 'fragments'})
+        receipt = require_digest(row['receipt_sha256'])
+        retention = require_digest(row['retention_sha256'])
+        if self.permission(receipt, as_of=as_of, transfer=transfer) != retention:
+            raise ValueError('retained_passage_permission_required')
+        fragments = row['fragments']
+        validate_fragments(self.reviews._receipt(receipt), fragments)
+        value = (receipt, retention, fingerprint(fragments), encode(fragments))
+        prior = self.db.execute(
+            'SELECT * FROM ' + TABLE + ' WHERE receipt_sha256=?', (receipt,)).fetchone()
+        if prior is not None and tuple(prior) != value:
+            raise ValueError('retained_passage_integrity_mismatch')
+        cur = self.db.execute('INSERT OR IGNORE INTO ' + TABLE + ' VALUES (?,?,?,?)', value)
+        return cur.rowcount
+
     def record_many(self, batch, expected_sha, *, as_of=None):
         require_digest(expected_sha)
         day = utc_day() if as_of is None else as_of
@@ -89,24 +108,29 @@ class RetainedPassages:
             for row in rows:
                 fields(row, {'receipt_sha256', 'retention_sha256', 'fragments'})
                 receipt = require_digest(row['receipt_sha256'])
-                retention = require_digest(row['retention_sha256'])
                 if receipt in seen:
                     raise ValueError('duplicate_retained_receipt')
                 seen.add(receipt)
-                if self.permission(receipt, as_of=day) != retention:
-                    raise ValueError('retained_passage_permission_required')
-                fragments = row['fragments']
-                validate_fragments(self.reviews._receipt(receipt), fragments)
-                value = (receipt, retention, fingerprint(fragments), encode(fragments))
-                prior = self.db.execute(
-                    'SELECT * FROM ' + TABLE + ' WHERE receipt_sha256=?', (receipt,)).fetchone()
-                if prior is not None and tuple(prior) != value:
-                    raise ValueError('retained_passage_integrity_mismatch')
-                cur = self.db.execute('INSERT OR IGNORE INTO ' + TABLE + ' VALUES (?,?,?,?)', value)
-                inserted += cur.rowcount
+                inserted += self.record_in_transaction(row, as_of=day)
         return {'batch_sha256': expected_sha, 'passages': len(rows), 'inserted': inserted,
                 'already_present': len(rows) - inserted, 'auto_publish': False,
                 'fresh_documentary_verification': False}
+
+    def transfer_rows(self, *, limit, as_of):
+        """Only text with explicit current transfer permission, in key order."""
+        if type(limit) is not int or limit < 0:
+            raise ValueError('invalid_retained_transfer_limit')
+        rows = []
+        for receipt, retention in self.db.execute(
+                'SELECT receipt_sha256,retention_sha256 FROM ' + TABLE + ' ORDER BY receipt_sha256'):
+            fragments = self.load(receipt, as_of=as_of, transfer=True)
+            if fragments is None:
+                continue
+            if len(rows) >= limit:
+                raise ValueError('retained_transfer_entry_limit')
+            rows.append({'receipt_sha256': receipt, 'retention_sha256': retention,
+                         'fragments': fragments})
+        return rows
 
     def load(self, receipt_sha, *, as_of=None, transfer=False):
         """Read only after current permission and every fragment digest match.
