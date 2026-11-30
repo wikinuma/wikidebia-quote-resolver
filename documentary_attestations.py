@@ -76,7 +76,7 @@ def validate_scope(scope):
     kind = scope.get('kind')
     if kind == 'edition':
         fields(scope, {'kind'})
-    elif kind == 'passage':
+    elif kind in ('passage', 'retention'):
         fields(scope, {'kind', 'receipt_sha256'})
         require_digest(scope['receipt_sha256'])
     elif kind in ('rights_document', 'rights_use'):
@@ -109,7 +109,7 @@ def validate_attestation(value):
     document, scope = value['document'], value['scope']
     key = scope_key(document, scope)
     kind = scope['kind']
-    if kind in ('passage', 'rights_use') and scope['receipt_sha256'] != value['origin_receipt_sha256']:
+    if kind in ('passage', 'rights_use', 'retention') and scope['receipt_sha256'] != value['origin_receipt_sha256']:
         raise ValueError('documentary_use_receipt_mismatch')
     review = value['review']
     fields(review, {'reviewer', 'reviewed_on', 'valid_until',
@@ -163,6 +163,25 @@ def validate_attestation(value):
             raise ValueError('incomplete_documentary_passage_review')
         if document['url'] not in urls:
             raise ValueError('documentary_passage_missing_target_evidence')
+    elif kind == 'retention':
+        fields(decision, {'status', 'basis', 'conditions',
+                          'local_storage_allowed', 'encrypted_transfer_allowed',
+                          'conditions_satisfied'})
+        if (decision['status'] not in ('retention_reviewed', 'denied', 'unresolved')
+                or decision['basis'] not in (None, 'public_domain', 'compatible_license', 'explicit_permission')):
+            raise ValueError('invalid_documentary_retention_status')
+        nonempty(decision['conditions'])
+        for name in ('local_storage_allowed', 'encrypted_transfer_allowed', 'conditions_satisfied'):
+            if type(decision[name]) is not bool:
+                raise ValueError('invalid_documentary_retention_permission')
+        if decision['status'] == 'retention_reviewed':
+            if (decision['basis'] is None or not decision['local_storage_allowed']
+                    or not decision['conditions_satisfied']):
+                raise ValueError('incomplete_documentary_retention_review')
+        elif decision['local_storage_allowed'] or decision['encrypted_transfer_allowed']:
+            raise ValueError('negative_documentary_retention_cannot_grant_permission')
+        if decision['encrypted_transfer_allowed'] and not decision['local_storage_allowed']:
+            raise ValueError('documentary_retention_transfer_without_storage')
     else:
         fields(decision, {'status', 'basis', 'conditions',
                           'all_passages_covered', 'all_conditions_representable'})
@@ -236,6 +255,15 @@ class DocumentaryAttestations:
             raise ValueError('documentary_attestation_integrity_mismatch')
         cur = self.db.execute('INSERT OR IGNORE INTO ' + TABLE + ' VALUES (?,?,?)',
                               (digest, key, raw))
+        # Retention permissions are distinct from publication rights. A
+        # conflicting new retention review must invalidate the cached text,
+        # atomically with recording that review. Keep all review metadata.
+        if value['scope']['kind'] == 'retention' and cur.rowcount:
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                               "AND name='retained_passages_v1'").fetchone():
+                self.db.execute(
+                    'DELETE FROM retained_passages_v1 WHERE receipt_sha256=? '
+                    'AND retention_sha256<>?', (value['origin_receipt_sha256'], digest))
         return digest, cur.rowcount == 1
 
     def record(self, value):
