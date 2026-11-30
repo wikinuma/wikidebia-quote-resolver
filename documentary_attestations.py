@@ -165,8 +165,8 @@ class DocumentaryAttestations:
     """Additive, append-only table in CitationRegistry's WorkLibrary DB.
 
     No migration or rewriting of prepared_citations_v1. Distinct decisions are
-    deliberately not resolved by recency. Future transport must validate and
-    carry their origin receipts as well as all competing attestations.
+    deliberately not resolved by recency. Transport must validate and carry
+    origin receipts as well as all competing attestations.
     """
     def __init__(self, registry):
         self.db = registry.db
@@ -198,20 +198,51 @@ class DocumentaryAttestations:
         if self._receipt(value['origin_receipt_sha256'])['target']['document'] != value['document']:
             raise ValueError('documentary_origin_document_mismatch')
 
-    def record(self, value):
+    def record_in_transaction(self, value):
+        """Shared insertion primitive; the caller owns commit and rollback."""
+        if not self.db.in_transaction:
+            raise ValueError('documentary_transaction_required')
         key = validate_attestation(value)
         self._validate_origin(value)
         digest = fingerprint(value)
         raw = encode(value)
+        existing = self.db.execute(
+            'SELECT scope_key,entry FROM ' + TABLE + ' WHERE attestation_sha256=?',
+            (digest,)).fetchone()
+        if existing is not None and tuple(existing) != (key, raw):
+            raise ValueError('documentary_attestation_integrity_mismatch')
+        cur = self.db.execute('INSERT OR IGNORE INTO ' + TABLE + ' VALUES (?,?,?)',
+                              (digest, key, raw))
+        return digest, cur.rowcount == 1
+
+    def record(self, value):
+        if self.db.in_transaction:
+            raise ValueError('documentary_requires_clean_transaction')
+        self.db.execute('BEGIN IMMEDIATE')
         with self.db:
-            existing = self.db.execute(
-                'SELECT scope_key,entry FROM ' + TABLE + ' WHERE attestation_sha256=?',
-                (digest,)).fetchone()
-            if existing is not None and tuple(existing) != (key, raw):
-                raise ValueError('documentary_attestation_integrity_mismatch')
-            self.db.execute('INSERT OR IGNORE INTO ' + TABLE + ' VALUES (?,?,?)',
-                            (digest, key, raw))
+            digest, _ = self.record_in_transaction(value)
         return digest
+
+    def _validated_row(self, digest, key, raw):
+        value = json.loads(raw)
+        if (validate_attestation(value) != key or fingerprint(value) != digest
+                or encode(value) != raw):
+            raise ValueError('documentary_attestation_integrity_mismatch')
+        self._validate_origin(value)
+        return {'attestation_sha256': digest, 'entry': value}
+
+    def transfer_rows(self, *, limit):
+        """Canonical full export, preserving competing and negative decisions."""
+        if type(limit) is not int or limit < 0:
+            raise ValueError('invalid_documentary_transfer_limit')
+        rows = []
+        for digest, key, raw in self.db.execute(
+                'SELECT attestation_sha256,scope_key,entry FROM ' + TABLE +
+                ' ORDER BY attestation_sha256'):
+            if len(rows) >= limit:
+                raise ValueError('documentary_transfer_entry_limit')
+            rows.append(self._validated_row(digest, key, raw))
+        return rows
 
     def _lookup_scope(self, document, scope, as_of):
         key = scope_key(document, scope)
@@ -219,12 +250,7 @@ class DocumentaryAttestations:
         for digest, raw in self.db.execute(
                 'SELECT attestation_sha256,entry FROM ' + TABLE +
                 ' WHERE scope_key=? ORDER BY attestation_sha256', (key,)):
-            value = json.loads(raw)
-            if (validate_attestation(value) != key or fingerprint(value) != digest
-                    or encode(value) != raw):
-                raise ValueError('documentary_attestation_integrity_mismatch')
-            self._validate_origin(value)
-            records.append({'attestation_sha256': digest, 'entry': value})
+            records.append(self._validated_row(digest, key, raw))
         if not records:
             return {'status': 'missing', 'attestations': []}
         if len(records) != 1:
