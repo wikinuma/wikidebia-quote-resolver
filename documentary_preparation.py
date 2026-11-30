@@ -81,7 +81,8 @@ def plan_options(args):
 
 def write_receipt_plan(registry, receipts, directory, options):
     """Emit one private, content-addressed plan; retries need no new review."""
-    from grouped_review import private_dir, write_private
+    from grouped_review import private_dir
+    from citation_inventory import atomic_private
     from retained_passages import utc_day
     request = request_for(receipts, **options)
     plan = plan_reviews(registry, request, as_of=utc_day())
@@ -96,7 +97,7 @@ def write_receipt_plan(registry, receipts, directory, options):
                 or path.stat().st_size != len(raw) or path.read_bytes() != raw):
             raise ValueError('stored_documentary_plan_changed')
     else:
-        write_private(path, plan)
+        atomic_private(path, plan)
     return {**summary, 'plan_path': str(path)}
 
 
