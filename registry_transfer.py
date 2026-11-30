@@ -499,7 +499,10 @@ def main(argv=None):
     s.add_argument('--include-retention', action='store_true')
     s.add_argument('--out', type=Path, required=True)
     s = sub.add_parser('record-attestations')
-    s.add_argument('--batch', type=Path, required=True)
+    data = s.add_mutually_exclusive_group(required=True)
+    data.add_argument('--batch', type=Path)
+    data.add_argument('--reply', type=Path,
+                      help='compact explicit documentary reply; requires a trusted plan')
     s.add_argument('--sha256', required=True)
     s.add_argument('--plan', type=Path)
     s.add_argument('--plan-sha256')
@@ -522,8 +525,11 @@ def main(argv=None):
         return 0
     if args.state is None:
         p.error('--state is required for registry commands')
-    if args.command == 'record-attestations' and bool(args.plan) != bool(args.plan_sha256):
-        p.error('--plan and --plan-sha256 must be supplied together')
+    if args.command == 'record-attestations':
+        if bool(args.plan) != bool(args.plan_sha256):
+            p.error('--plan and --plan-sha256 must be supplied together')
+        if args.reply and not args.plan:
+            p.error('--reply requires --plan and --plan-sha256')
     selection = None
     selection_sha = None
     if args.command in ('inventory', 'export'):
@@ -564,15 +570,16 @@ def main(argv=None):
             elif args.command in ('record-attestations', 'query-attestations'):
                 from documentary_attestations import DocumentaryAttestations
                 if args.command == 'record-attestations':
-                    batch = read_private_json(args.batch)
                     if args.plan:
-                        from documentary_preparation import record_planned_reviews
+                        from documentary_preparation import record_planned_reviews, record_planned_reply
                         from retained_passages import utc_day
-                        result = record_planned_reviews(
+                        record = record_planned_reply if args.reply else record_planned_reviews
+                        result = record(
                             registry, read_private_json(args.plan), args.plan_sha256,
-                            batch, args.sha256, as_of=utc_day())
+                            read_private_json(args.reply or args.batch), args.sha256, as_of=utc_day())
                     else:
-                        result = DocumentaryAttestations(registry).record_many(batch, args.sha256)
+                        result = DocumentaryAttestations(registry).record_many(
+                            read_private_json(args.batch), args.sha256)
                 else:
                     store = DocumentaryAttestations(registry)
                     from datetime import datetime, timezone
