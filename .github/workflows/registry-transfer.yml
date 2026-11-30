@@ -6,6 +6,8 @@ on:
       - 'registry_transfer.py'
       - 'citation_registry.py'
       - 'tests/test_registry_transfer.py'
+      - 'documentary_attestations.py'
+      - 'tests/test_documentary_attestations.py'
       - 'translation_handoff.py'
       - 'experiments/REGISTRY-TRANSFER.md'
       - 'prepared_resolution.py'
