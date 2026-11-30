@@ -420,6 +420,10 @@ def main(argv=None):
     s = sub.add_parser('record-attestations')
     s.add_argument('--batch', type=Path, required=True)
     s.add_argument('--sha256', required=True)
+    s = sub.add_parser('retain-passages',
+                       help='record only explicitly permitted exact fragments from private evidence')
+    s.add_argument('--batch', type=Path, required=True)
+    s.add_argument('--sha256', required=True)
     s = sub.add_parser('query-attestations')
     s.add_argument('--request', type=Path, required=True)
     s.add_argument('--sha256', required=True)
@@ -452,6 +456,10 @@ def main(argv=None):
             registry = CitationRegistry(library.db)
             if args.command == 'import':
                 result = import_bundle(registry, read_private_json(args.bundle), args.sha256)
+            elif args.command == 'retain-passages':
+                from retained_passages import RetainedPassages
+                result = RetainedPassages(registry).record_many(
+                    read_private_json(args.batch), args.sha256)
             elif args.command in ('record-attestations', 'query-attestations'):
                 from documentary_attestations import DocumentaryAttestations
                 store = DocumentaryAttestations(registry)
