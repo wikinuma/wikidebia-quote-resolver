@@ -246,6 +246,78 @@ class DocumentaryAttestations:
             digest, _ = self.record_in_transaction(value)
         return digest
 
+    def record_many(self, values, expected_sha):
+        """Atomic, explicit recording of privately prepared reviews.
+
+        A trusted review package is the input. Do not interpret a missing
+        attestation or a reviewed linguistic receipt as a rights decision.
+        """
+        require_digest(expected_sha)
+        fields(values, {'schema', 'attestations'})
+        rows = values['attestations']
+        if (values['schema'] != 'wikidebia-documentary-review-batch-1'
+                or not isinstance(rows, list) or len(rows) > 50000
+                or fingerprint(values) != expected_sha):
+            raise ValueError('invalid_documentary_review_batch')
+        if self.db.in_transaction:
+            raise ValueError('documentary_requires_clean_transaction')
+        self.db.execute('BEGIN IMMEDIATE')
+        with self.db:
+            keys = set()
+            inserted = 0
+            for value in rows:
+                digest, added = self.record_in_transaction(value)
+                if digest in keys:
+                    raise ValueError('duplicate_documentary_review_batch_entry')
+                keys.add(digest)
+                inserted += int(added)
+        return {'batch_sha256': expected_sha, 'attestations': len(rows),
+                'inserted': inserted, 'already_present': len(rows) - inserted,
+                'auto_publish': False, 'fresh_documentary_verification': False}
+
+    def query_many(self, request, expected_sha, *, as_of):
+        """Retrieve scoped reviews and their origin receipts, without text.
+
+        Use one transaction and one private registry for the whole Work. This
+        is an evidence packet, not an editorial decision or a source audit.
+        The consumer must independently rebind it to its fresh candidates.
+        """
+        require_digest(expected_sha)
+        iso_date(as_of)
+        fields(request, {'schema', 'target_origin', 'target_policy_sha256', 'items'})
+        items = request['items']
+        if (request['schema'] != 'wikidebia-documentary-query-1'
+                or not isinstance(items, list) or len(items) > 50000
+                or fingerprint(request) != expected_sha):
+            raise ValueError('invalid_documentary_query')
+        validate_scope({'kind': 'rights_document', 'target_origin': request['target_origin'],
+                        'target_policy_sha256': request['target_policy_sha256']})
+        if self.db.in_transaction:
+            raise ValueError('documentary_requires_clean_transaction')
+        results, receipts, seen = [], {}, set()
+        self.db.execute('BEGIN')
+        with self.db:
+            for item in items:
+                fields(item, {'id', 'receipt_sha256', 'document', 'use_sha256'})
+                nonempty(item['id'], 200)
+                if item['id'] in seen:
+                    raise ValueError('duplicate_documentary_query_item')
+                seen.add(item['id'])
+                evidence = self.applicability(item['receipt_sha256'], item['document'],
+                    target_origin=request['target_origin'],
+                    target_policy_sha256=request['target_policy_sha256'],
+                    use_sha256=item['use_sha256'], as_of=as_of)
+                results.append({'id': item['id'], 'applicability': evidence})
+                for scope in evidence['scopes'].values():
+                    for row in scope['attestations']:
+                        origin = row['entry']['origin_receipt_sha256']
+                        if origin not in receipts:
+                            receipts[origin] = self._receipt(origin)
+        return {'schema': 'wikidebia-documentary-query-result-1',
+                'request_sha256': expected_sha, 'as_of': as_of,
+                'rows': results, 'origin_receipts': receipts,
+                'auto_publish': False, 'fresh_documentary_verification': False}
+
     def _validated_row(self, digest, key, raw):
         value = json.loads(raw)
         if (validate_attestation(value) != key or fingerprint(value) != digest
