@@ -1,0 +1,183 @@
+"""Synthetic documentary evidence only: no network, real rights or receipts."""
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from alignment_store import document_identity
+from citation_registry import CitationRegistry
+from documentary_attestations import (
+    COMMON_EDITION_FIELDS, SCHEMA, DocumentaryAttestations, validate_attestation,
+)
+from test_citation_registry import RAW, QUOTE, ENGLISH, candidate, document, ref, review
+from work_library import WorkLibrary
+
+ORIGIN = 'https://en.wikidebates.org'
+POLICY = '1' * 64
+USE_A = '2' * 64
+USE_B = '3' * 64
+
+
+class DocumentaryAttestationsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'works.sqlite3'
+        self.lib = WorkLibrary(self.path)
+        self.addCleanup(self.lib.db.close)
+        self.registry = CitationRegistry(self.lib.db)
+        self.doc = document()
+        self.identity = document_identity(self.doc)
+        self.a = self.save_receipt(RAW, self.doc, [[0, 20]])
+        self.b = self.save_receipt(RAW.replace(QUOTE, 'Une autre phrase de test.'),
+                                   self.doc, [[21, 43]])
+        self.old_rows = self.lib.db.execute(
+            'SELECT * FROM prepared_citations_v1 ORDER BY entry_sha256').fetchall()
+        self.store = DocumentaryAttestations(self.registry)
+
+    def save_receipt(self, raw, doc, ranges):
+        rf, cand = ref(raw), candidate(doc)
+        rv = review(raw, rf, doc, cand, 'boundary_adjustment', ranges)
+        return self.registry.record(raw, rf, doc, cand, rv)['entry_sha256']
+
+    def edition(self):
+        metadata = dict.fromkeys(COMMON_EDITION_FIELDS)
+        metadata.update(authors='Test author', work='Test edition',
+                        translation_credit='Test translator', link=self.doc.url)
+        return {
+            'schema': SCHEMA, 'document': self.identity, 'scope': {'kind': 'edition'},
+            'origin_receipt_sha256': self.a, 'auto_publish': False,
+            'review': {'reviewer': 'test-editor', 'reviewed_on': '2026-01-01',
+                       'valid_until': None, 'evidence_urls': [self.doc.url],
+                       'note': 'Synthetic review fixture, not a real decision.'},
+            'decision': {'metadata': metadata, 'applies_to_all_passages': True,
+                         'missing_metadata_reviewed': True,
+                         'translation_credit_reviewed': True},
+        }
+
+    def rights(self, *, per_use=False):
+        v = self.edition()
+        scope = {'kind': 'rights_use' if per_use else 'rights_document',
+                 'target_origin': ORIGIN, 'target_policy_sha256': POLICY}
+        if per_use:
+            scope.update(receipt_sha256=self.a, use_sha256=USE_A)
+        v['scope'] = scope
+        v['decision'] = {
+            'status': 'reuse_reviewed',
+            'basis': 'reviewed_quotation_exception' if per_use else 'compatible_license',
+            'conditions': 'Synthetic attribution conditions.',
+            'all_passages_covered': not per_use, 'all_conditions_representable': True,
+        }
+        return v
+
+    def lookup(self, receipt=None, doc=None, **kwargs):
+        opts = {'target_origin': ORIGIN, 'target_policy_sha256': POLICY,
+                'use_sha256': USE_A, 'as_of': '2026-02-01'}
+        opts.update(kwargs)
+        return self.store.lookup(receipt or self.a, doc or self.identity, **opts)
+
+    def test_edition_and_document_rights_shared_across_two_receipts(self):
+        edition = self.edition()
+        digest = self.store.record(edition)
+        self.assertEqual(self.store.record(edition), digest)
+        self.store.record(self.rights())
+        with WorkLibrary(self.path) as other:
+            self.store = DocumentaryAttestations(CitationRegistry(other.db))
+            for key in (self.a, self.b):
+                result = self.lookup(key)
+                self.assertEqual(result['edition']['status'], 'attestation_found')
+                self.assertEqual(result['edition']['attestations'][0]['attestation_sha256'], digest)
+                self.assertEqual(result['rights_document']['status'], 'attestation_found')
+                self.assertEqual(result['rights_use']['status'], 'missing')
+                self.assertFalse(result['auto_publish'])
+                self.assertFalse(result['fresh_documentary_verification'])
+        rows = self.lib.db.execute(
+            'SELECT * FROM prepared_citations_v1 ORDER BY entry_sha256').fetchall()
+        self.assertEqual(rows, self.old_rows)
+        self.assertEqual(len(self.lib.db.execute(
+            'SELECT * FROM documentary_attestations_v1').fetchall()), 2)
+        self.assertNotIn(QUOTE, repr(rows))
+        self.assertNotIn(ENGLISH, repr(self.lib.export()))
+
+    def test_use_rights_never_shared_with_another_receipt_or_context(self):
+        self.store.record(self.rights(per_use=True))
+        self.assertEqual(self.lookup()['rights_use']['status'], 'attestation_found')
+        for result in (self.lookup(self.b), self.lookup(use_sha256=USE_B),
+                       self.lookup(target_policy_sha256='4' * 64),
+                       self.lookup(target_origin='https://other.example.org')):
+            self.assertEqual(result['rights_use']['status'], 'missing')
+            self.assertEqual(result['rights_document']['status'], 'missing')
+
+    def test_changed_body_or_blocks_never_reuse_document_attestation(self):
+        self.store.record(self.edition())
+        for i, doc in enumerate((document(digest='d' * 64),
+                                 document(blocks=[ENGLISH[:20], ENGLISH[20:]]))):
+            key = self.save_receipt(RAW.replace(QUOTE, 'Autre passage ' + str(i)), doc, [[0, 10]])
+            self.assertEqual(self.lookup(key, document_identity(doc))['edition']['status'], 'missing')
+            with self.assertRaises(ValueError):
+                self.lookup(self.a, document_identity(doc))
+
+    def test_expired_future_and_competing_records_are_distinct(self):
+        first = self.rights()
+        first['review']['valid_until'] = '2026-01-31'
+        self.store.record(first)
+        self.assertEqual(self.lookup(as_of='2025-12-31')['rights_document']['status'], 'not_yet_valid')
+        self.assertEqual(self.lookup(as_of='2026-01-31')['rights_document']['status'], 'attestation_found')
+        self.assertEqual(self.lookup()['rights_document']['status'], 'expired')
+        second = self.rights()
+        second['decision'].update(status='denied', basis=None, all_conditions_representable=False)
+        self.store.record(second)
+        result = self.lookup()['rights_document']
+        self.assertEqual(result['status'], 'competing_attestations')
+        self.assertEqual(len(result['attestations']), 2)
+
+    def test_contextual_denial_is_not_erased_by_document_review(self):
+        self.store.record(self.rights())
+        denial = self.rights(per_use=True)
+        denial['decision'].update(status='denied', basis=None, all_conditions_representable=False)
+        self.store.record(denial)
+        result = self.lookup()
+        self.assertEqual(result['rights_use']['attestations'][0]['entry']['decision']['status'], 'denied')
+        self.assertFalse(result['auto_publish'])
+
+    def test_reject_invalid_scope_origin_metadata_and_rights(self):
+        bad = self.rights()
+        bad['decision']['basis'] = 'reviewed_quotation_exception'
+        with self.assertRaises(ValueError):
+            self.store.record(bad)
+        bad = self.rights()
+        bad['decision']['all_conditions_representable'] = False
+        with self.assertRaises(ValueError):
+            self.store.record(bad)
+        bad = self.edition()
+        bad['decision']['metadata']['page'] = '12'
+        with self.assertRaises(ValueError):
+            self.store.record(bad)
+        bad = deepcopy(self.edition())
+        bad['document']['body_sha256'] = 'f' * 64
+        with self.assertRaises(ValueError):
+            self.store.record(bad)
+        bad = self.edition()
+        bad['origin_receipt_sha256'] = 'e' * 64
+        with self.assertRaises(ValueError):
+            self.store.record(bad)
+        bad = self.rights(per_use=True)
+        bad['scope']['receipt_sha256'] = self.b
+        with self.assertRaises(ValueError):
+            validate_attestation(bad)
+        bad = self.rights()
+        bad['auto_publish'] = True
+        with self.assertRaises(ValueError):
+            self.store.record(bad)
+        self.assertEqual(self.lookup()['edition']['status'], 'missing')
+
+    def test_corrupt_record_fails_closed(self):
+        self.store.record(self.edition())
+        with self.lib.db:
+            self.lib.db.execute("UPDATE documentary_attestations_v1 SET entry='{}'")
+        with self.assertRaises(ValueError):
+            self.lookup()
+
+
+if __name__ == '__main__':
+    unittest.main()
