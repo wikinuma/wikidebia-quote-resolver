@@ -286,3 +286,124 @@ class TranslationHandoffTests(unittest.TestCase):
         self.assertNotIn('published_passage',outputs[1]['rows'][0])
         self.assertEqual(client.requests,0)
 
+
+
+class PreparedCorrespondenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.library = WorkLibrary(Path(self.tmp.name)/'works.sqlite3')
+        self.addCleanup(self.library.db.close)
+        self.registry = CitationRegistry(self.library.db)
+        self.doc = document()
+        self.ref = ref(RAW, 7)
+        self.calls = []
+        self.audit_calls = []
+        self.retrieval = SimpleNamespace(client=SimpleNamespace(events=[]),
+            retrieve=lambda case: self.calls.append(case['id']) or
+                {'id': case['id'], 'status': 'candidate_review_required'})
+        self.audit = SimpleNamespace(document=self.load_doc, publication={})
+
+    def load_doc(self, url, lang):
+        self.audit_calls.append((url, lang))
+        return self.doc
+
+    def entry(self, **changes):
+        from citation_registry import target_identity
+        target = target_identity(self.doc, candidate(self.doc))
+        return {'case_id': 'frozen-fixture', 'source_key': source_identity(RAW, self.ref)['source_key'],
+                'citation_ref': self.ref, 'wiki_title': 'Fixture', 'cohort': 'test',
+                'route': 'reconstruct_continuous_span', 'disposition': 'located_pending',
+                'target_url': self.doc.url, 'receipt_sha256': None, 'staging_report': None,
+                'evidence': {'path': 'prior-report.json'},
+                'documentary_history': [{'evidence': {'targets': [target]}}],
+                'rights': 'unreviewed', 'auto_publish': False, **changes}
+
+    def install(self, *entries):
+        from prepared_correspondences import INDEX, PreparedCorrespondences
+        index = {'schema': INDEX, 'inventory_sha256': 'a'*64, 'entries': list(entries)}
+        store = PreparedCorrespondences(self.registry)
+        return store.record_index(index, fingerprint(index))
+
+    def handoff(self, item=None, **kwargs):
+        return prepare_handoff(request(item or locked()), self.registry, self.retrieval,
+                               lambda title, rev: RAW, self.audit, **kwargs)['rows'][0]
+
+    def test_reuse_exact_known_span_without_search_or_receipt_fabrication(self):
+        e = self.entry()
+        self.assertEqual(self.install(e)['correspondences_inserted'], 1)
+        self.assertEqual(self.install(e)['correspondences_inserted'], 0)
+        for search_missing in (False, True):
+            row = self.handoff(search_missing=search_missing)
+            self.assertEqual(row['state'], RETRY)
+            self.assertEqual(row['evidence']['reason'], 'prepared_correspondence_exact_fragments_pending')
+            self.assertEqual(row['evidence']['reconstructed_fragments'][0]['text'], ENGLISH)
+            self.assertNotIn('published_passage', row)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.library.db.execute('SELECT count(*) FROM prepared_citations_v1').fetchone()[0], 0)
+        self.assertNotIn(ENGLISH, str(self.library.db.execute(
+            'SELECT entry FROM prepared_correspondences_v1').fetchall()))
+
+    def test_locator_only_hold_changed_revision_and_conflict_never_search(self):
+        self.install(self.entry(documentary_history=[]))
+        self.assertEqual(self.handoff()['evidence']['reason'], 'prepared_correspondence_pending')
+        self.assertEqual(self.handoff(locked(revision=8))['evidence']['reason'],
+                         'prepared_correspondence_occurrence_changed')
+        self.install(self.entry(case_id='second-case'))
+        self.assertEqual(self.handoff()['evidence']['reason'], 'prepared_correspondence_conflict')
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.audit_calls, [])
+
+    def test_changed_document_fails_closed_and_existing_receipt_takes_priority(self):
+        self.install(self.entry())
+        self.doc = document(digest='b'*64)
+        row = self.handoff()
+        self.assertEqual(row['evidence']['reason'], 'prepared_correspondence_documentary_retry')
+        self.assertNotIn('reconstructed_fragments', row['evidence'])
+        self.doc = document()
+        c = candidate(self.doc)
+        self.registry.record(RAW, self.ref, self.doc, c, review(RAW, self.ref, self.doc, c))
+        row = self.handoff()
+        self.assertEqual(row['state'], REVIEWED)
+        self.assertEqual(row['published_passage']['fragments'][0]['text'], ENGLISH)
+        self.assertEqual(self.calls, [])
+
+    def test_existing_wave_never_opens_retrieval_for_known_correspondence(self):
+        self.install(self.entry(documentary_history=[]))
+        self.audit.client = SimpleNamespace(requests=0, budget=10)
+        client = SimpleNamespace(requests=0, budget=10, events=[])
+        seen = []
+        def persist(handoff):
+            seen.append(handoff)
+            return {'states': aggregate(handoff)}
+        wave = prepare_wave([request(locked())], self.registry, lambda title, rev: RAW,
+                            self.audit, client, lambda: self.fail('unexpected retrieval'),
+                            persist, lookup_only=False)
+        self.assertEqual(wave['search'], [])
+        self.assertEqual(seen[0]['rows'][0]['evidence']['reason'], 'prepared_correspondence_pending')
+
+    def test_encrypted_payload_v4_contract_roundtrip_is_append_only(self):
+        from copy import deepcopy
+        from registry_transfer import export_bundle, import_bundle
+        self.install(self.entry())
+        c = candidate(self.doc)
+        self.registry.record(RAW, self.ref, self.doc, c, review(RAW, self.ref, self.doc, c))
+        bundle = export_bundle(self.registry, include_correspondences=True)
+        self.assertEqual(bundle['schema'], 'wikidebia-prepared-receipt-transfer-4')
+        self.assertEqual(len(bundle['prepared_correspondences']), 1)
+        self.assertEqual(len(bundle['entries']), 1)
+        with WorkLibrary(Path(self.tmp.name)/'other.sqlite3') as other:
+            dst = CitationRegistry(other.db)
+            with self.assertRaises(ValueError):
+                import_bundle(dst, bundle, fingerprint(bundle))
+            first = import_bundle(dst, bundle, fingerprint(bundle), allow_retained_passages=True)
+            self.assertEqual(first['correspondences_inserted'], 1)
+            self.assertEqual(first['inserted'], 1)
+            repeat = import_bundle(dst, bundle, fingerprint(bundle), allow_retained_passages=True)
+            self.assertEqual(repeat['correspondences_inserted'], 0)
+            self.assertEqual(repeat['inserted'], 0)
+            altered = deepcopy(bundle)
+            altered['prepared_correspondences'][0]['entry']['auto_publish'] = True
+            with self.assertRaises(ValueError):
+                import_bundle(dst, altered, fingerprint(altered), allow_retained_passages=True)
+            self.assertEqual(dst.db.execute('SELECT count(*) FROM prepared_correspondences_v1').fetchone()[0], 1)

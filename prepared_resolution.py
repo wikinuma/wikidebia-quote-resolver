@@ -30,7 +30,7 @@ def classify(row, events=()):
 
 
 def resolve_occurrence(case, registry, retrieval, load_raw, audit, *, search_missing=True, retained=None,
-                       exact_misses_only=False):
+                       exact_misses_only=False, reconstruct_correspondence=False):
     """Return (state, metadata-only evidence, private reconstructed passage).
 
     Revalidate the complete source identity and the stored target before reuse.
@@ -58,6 +58,11 @@ def resolve_occurrence(case, registry, retrieval, load_raw, audit, *, search_mis
                     'publication': audit.publication.get(('en', url), {}),
                     'rights': 'unreviewed'}
                 return REVIEWED, evidence, restored
+        if found['status'] == 'miss':
+            from prepared_correspondences import lookup_known
+            known = lookup_known(registry, case, audit if reconstruct_correspondence else None)
+            if known is not None:
+                return RETRY, {**known, 'rights': 'unreviewed', 'auto_publish': False}, None
         if not search_missing or (exact_misses_only and found['status'] != 'miss'):
             if found['status'] == 'reviewed_receipt_found':
                 return RETRY, {'reason': 'stored_passage_not_revalidated'}, None

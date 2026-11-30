@@ -167,7 +167,8 @@ def prepare_handoff(request, registry, retrieval, load_raw, audit, *,
         row['source_key'] = case['source_key']
         state, evidence, restored = resolve_occurrence(
             case, registry, retrieval, load_raw, audit, search_missing=search_missing,
-            retained=retained, exact_misses_only=exact_misses_only)
+            retained=retained, exact_misses_only=exact_misses_only,
+            reconstruct_correspondence=True)
         row.update(state=state, evidence=evidence)
         if state == REVIEWED:
             # Private exact fragments only. Never a translated/approved kit field.
