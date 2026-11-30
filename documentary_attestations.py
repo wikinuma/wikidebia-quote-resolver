@@ -294,7 +294,7 @@ class DocumentaryAttestations:
                         'target_policy_sha256': request['target_policy_sha256']})
         if self.db.in_transaction:
             raise ValueError('documentary_requires_clean_transaction')
-        results, receipts, seen = [], {}, set()
+        results, receipts, attestations, seen = [], {}, {}, set()
         self.db.execute('BEGIN')
         with self.db:
             for item in items:
@@ -307,15 +307,26 @@ class DocumentaryAttestations:
                     target_origin=request['target_origin'],
                     target_policy_sha256=request['target_policy_sha256'],
                     use_sha256=item['use_sha256'], as_of=as_of)
-                results.append({'id': item['id'], 'applicability': evidence})
+                # Keep each private attestation only once in a batch. The
+                # consumer resolves the references before independent checks.
                 for scope in evidence['scopes'].values():
+                    refs = []
                     for row in scope['attestations']:
-                        origin = row['entry']['origin_receipt_sha256']
+                        key, entry = row['attestation_sha256'], row['entry']
+                        if key in attestations and attestations[key] != entry:
+                            raise ValueError('documentary_query_attestation_mismatch')
+                        attestations[key] = entry
+                        refs.append(key)
+                        origin = entry['origin_receipt_sha256']
                         if origin not in receipts:
                             receipts[origin] = self._receipt(origin)
+                    scope['attestation_sha256s'] = refs
+                    del scope['attestations']
+                results.append({'id': item['id'], 'applicability': evidence})
         return {'schema': 'wikidebia-documentary-query-result-1',
                 'request_sha256': expected_sha, 'as_of': as_of,
                 'rows': results, 'origin_receipts': receipts,
+                'attestations': attestations,
                 'auto_publish': False, 'fresh_documentary_verification': False}
 
     def _validated_row(self, digest, key, raw):
@@ -431,10 +442,18 @@ class DocumentaryAttestations:
                     credit in (metadata[name] or '')
                     for name in ('authors', 'article', 'work', 'publisher')):
                 reasons.append('edition:translation_credit_not_represented')
+        # Mechanical bibliographic projection only. The quotation itself
+        # must still be reconstructed from the freshly verified fragments.
+        projected = None
+        if not reasons:
+            projected = dict(selected['edition']['entry']['decision']['metadata'])
+            del projected['translation_credit']
+            passage = selected['passage']['entry']['decision']
+            projected.update(page=passage['page'], location=passage['location'])
         return {'schema': 'wikidebia-documentary-applicability-1',
                 'receipt_sha256': receipt_sha256, 'document': document,
                 'target_origin': target_origin, 'target_policy_sha256': target_policy_sha256,
                 'use_sha256': use_sha256, 'as_of': as_of,
                 'status': 'reviews_available' if not reasons else 'documentary_review_required',
-                'reasons': reasons, 'scopes': scopes,
+                'reasons': reasons, 'scopes': scopes, 'projected_metadata': projected,
                 'auto_publish': False, 'fresh_documentary_verification': False}
