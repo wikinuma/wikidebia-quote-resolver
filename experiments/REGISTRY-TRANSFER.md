@@ -244,3 +244,76 @@ effacées. Le cache n'autorise jamais à sauter la revalidation fraîche du
 document ni à considérer une citation comme publiable.
 Aucune opération sur la campagne historique ni aucun droit réel ne sont
 attestés par les tests synthétiques.
+
+
+### Préparation documentaire immédiatement après un nouveau lot (hors Codex)
+
+Ne pas repartir de l'inventaire historique ni des anciens Works. Le
+résultat JSON de `grouped_review.apply_review` ou de l'application de
+la revue linguistique du handoff contient la liste `receipts` des
+reçus effectivement enregistrés. Conserver ce résultat dans un fichier
+privé, puis :
+
+    python registry_transfer.py --state "$STATE" plan-attestations \
+        --record-result "$PRIVATE/new-review-result.json" \
+        --target-origin https://en.wikidebates.org \
+        --target-policy-sha256 "$TARGET_POLICY_SHA" \
+        --out "$PRIVATE/documentary-plan.json"
+
+Le consommateur de confiance fournit l'empreinte du périmètre de la
+politique cible versionnée par le kit (fonction
+`documentary_policy_sha256()`), jamais une empreinte choisie par le
+réviseur. On peut passer plusieurs `--record-result` ou sélectionner les
+nouveaux reçus explicitement par `--receipt-sha256` répété. La sélection
+est obligatoire ; un résultat vide reste vide. Aucun accès réseau, aucune
+lecture des anciens Works et aucune recherche de correspondance. Ajouter
+`--include-retention` seulement si la revue de rétention est souhaitée.
+
+Le plan privé, sans texte de citation, indexe les documents exacts, les
+reçus, les tâches par portée et les attestations présentes. Le résumé
+imprime uniquement l'empreinte `plan_sha256` et les compteurs. Une tâche
+bibliographique et une tâche de droits documentaires sont communes aux
+reçus du même document exact ; les tâches de passage et de rétention
+restent propres à chaque reçu. Ne traiter que les tâches de statut
+`missing`. Les états négatifs, concurrents, expirés, non encore valides,
+les crédits non représentables et les incohérences d'édition demandent
+un traitement distinct ; ne pas empiler une nouvelle décision positive
+pour effacer une décision existante. Les reçus linguistiques ambigus
+sont signalés sans préparer de tâches. Une portée de droits contextuels
+ne peut pas être déterminée sans le contexte final et n'est pas planifiée
+ici.
+
+La revue documentaire doit vérifier les sources réelles, l'édition,
+les crédits, les conditions de réutilisation et les limites du passage
+pendant que ces sources sont déjà consultées hors Codex. Les notices
+automatiques, le simple reçu linguistique, l'absence de droits connus
+ou une bibliographie similaire ne constituent pas ces attestations.
+Le plan ne certifie ni fraîcheur ni vérité documentaire.
+
+Pour éviter de recopier les identités et les empreintes, utiliser la
+réponse compacte `wikidebia-documentary-plan-reply-1`, avec
+`plan_sha256` et une liste `reviews`. Chaque élément a exactement
+`task_sha256`, `review` (réviseur, date, validité, URL de preuve et note)
+et `decision` (tous les champs explicites de la portée décrite plus
+haut). Pour un passage, omettre `edition_attestation_sha256` : Python
+calcule cette empreinte depuis l'attestation d'édition explicitement
+revue dans la réponse ou celle déjà applicable dans le plan. Rien
+d'autre n'est déduit. Seules les tâches réellement résolues sont
+renvoyées ; il est possible de rendre un lot partiel.
+
+    python registry_transfer.py --state "$STATE" record-attestations \
+        --plan "$PRIVATE/documentary-plan.json" --plan-sha256 "$PLAN_SHA" \
+        --reply "$PRIVATE/documentary-reply.json" --sha256 "$REPLY_SHA"
+
+Le fichier de réponse est canonique (même sérialisation et SHA-256 que
+les autres lots, sans saut de ligne final dans l'empreinte). La version
+complète `--batch` reste utilisable, avec ou sans plan, comme auparavant.
+Le mode lié au plan contrôle à nouveau le registre sous transaction,
+refuse les tâches hors sélection, les nouvelles décisions concurrentes
+et une référence d'édition incohérente ; une répétition exacte est
+idempotente. Les attestations produites sont celles du registre
+existant, directement exportables en V2/V3, sans format parallèle ni
+nouvelle base. Le compteur `remaining_missing_by_kind` permet de
+reprendre uniquement les lacunes ; un zéro n'est pas une autorisation
+de publication (des tâches peuvent être bloquées). Le cache textuel
+reste soumis à `retain-passages` et à une permission explicite distincte.
