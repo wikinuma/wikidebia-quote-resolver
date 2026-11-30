@@ -322,6 +322,16 @@ class Campaign:
                 break
         return result
 
+    def documentary_receipts(self, reply):
+        """The exact submitted, successfully applied packet only."""
+        from documentary_preparation import applied_packet_receipts
+        digest = reply['packet_sha256']
+        row = self.db.execute('SELECT packet,state,reply FROM campaign_packets_v1 '
+                              'WHERE digest=?', (digest,)).fetchone()
+        if not row or row[1] != 'applied' or row[2] != encode(reply):
+            raise ValueError('documentary_packet_not_identically_applied')
+        return applied_packet_receipts(self.registry, json.loads(row[0]), reply)
+
     def apply_many(self, replies, load_raw, audit):
         """Validate the batch envelope before processing. Each packet is
         committed independently; successful siblings survive a rejected or
@@ -696,16 +706,31 @@ def execute(args, state, library):
                       'progressive_stages':dict(Counter(p['payload'].get('progressive_review', {}).get('stage', 'expanded') for _,p in pairs))})
             show(campaign.summary())
         elif args.command in {'apply','apply-many'}:
+            from documentary_preparation import plan_options, write_receipt_plan
+            options = plan_options(args)
             reply = json.load(sys.stdin) if str(args.reply) == '-' else json.loads(
                 args.reply.read_text(encoding='utf-8'))
             if args.command == 'apply':
-                show(campaign.apply(reply, fresh, audit))
+                result = campaign.apply(reply, fresh, audit)
+                applied = [reply]
             else:
                 result = campaign.apply_many(reply,fresh,audit)
-                show(result)
-                show(campaign.summary())
-                return int(bool(result['statuses'].get('rejected')))
+                successful = {r['packet_sha256'] for r in result['results']
+                              if r['status'] in ('applied', 'already_applied')}
+                applied = [r for r in reply if r['packet_sha256'] in successful]
+            if options is not None:
+                keys = set()
+                for accepted in applied:
+                    keys.update(campaign.documentary_receipts(accepted))
+                # Emit one plan for the whole accepted wave, even when some
+                # siblings were rejected. Retrying this exact applied reply
+                # reuses stored receipts, never calls the source loaders.
+                result['documentary_plan'] = write_receipt_plan(
+                    campaign.registry, keys, state/'outgoing', options)
+            show(result)
             show(campaign.summary())
+            if args.command == 'apply-many':
+                return int(bool(result['statuses'].get('rejected')))
     return 0
 
 
@@ -779,6 +804,9 @@ def main():
     apply.add_argument('reply', type=Path, help='JSON path or - for stdin')
     bulk = sub.add_parser('apply-many',help='Import an array of complete per-packet replies')
     bulk.add_argument('reply',type=Path,help='JSON path or - for stdin')
+    from documentary_preparation import add_plan_options, plan_options
+    add_plan_options(apply)
+    add_plan_options(bulk)
     negative = sub.add_parser('close-negative')
     negative.add_argument('occurrence')
     negative.add_argument('--reason', required=True)
@@ -790,6 +818,10 @@ def main():
         p.error('invalid processing limits')
     if getattr(a, 'novel_only', False) and getattr(a, 'progressive', False):
         p.error('--novel-only requires wide review (without --progressive)')
+    try:
+        plan_options(a)
+    except ValueError as exc:
+        p.error(str(exc))
     os.umask(0o077)
     state = private_dir(a.state)
     with (state/'campaign.lock').open('a') as lock:

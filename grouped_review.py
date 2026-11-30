@@ -339,7 +339,15 @@ def main():
     b.add_argument('--packet-sha', required=True)
     b.add_argument('--reply', type=Path, required=True)
     b.add_argument('--db', type=Path, required=True)
+    from documentary_preparation import add_plan_options, plan_options, receipt_keys, write_receipt_plan
+    add_plan_options(b)
     args = p.parse_args()
+    try:
+        options = plan_options(args)
+    except ValueError as exc:
+        p.error(str(exc))
+    if options is not None:
+        private_dir(args.db.parent / 'outgoing')
     with tempfile.TemporaryDirectory(prefix='private-grouped-review-') as tmp:
         auditor = Auditor(PilotClient(Path(tmp), budget=500))
         loader = pinned_loader(auditor.client)
@@ -363,8 +371,12 @@ def main():
             packet = json.loads(args.packet.read_text(encoding='utf-8'))
             reply = json.loads(args.reply.read_text(encoding='utf-8'))
             with WorkLibrary(args.db) as library:
+                registry = CitationRegistry(library.db)
                 result = apply_review(packet, reply, args.packet_sha,
-                                      CitationRegistry(library.db), loader, auditor.document)
+                                      registry, loader, auditor.document)
+                if options is not None:
+                    result['documentary_plan'] = write_receipt_plan(
+                        registry, receipt_keys([result]), args.db.parent / 'outgoing', options)
             print(json.dumps(result))
     return 0
 
