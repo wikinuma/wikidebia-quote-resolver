@@ -386,5 +386,53 @@ class DocumentaryAttestationsTests(unittest.TestCase):
         self.assertEqual(self.applicability(self.b)['reasons'], ['passage:missing'])
 
 
+    def test_record_batch_is_atomic_and_idempotent(self):
+        edition = self.edition()
+        rights = self.rights()
+        passage = self.passage(fingerprint(edition))
+        batch = {'schema': 'wikidebia-documentary-review-batch-1',
+                 'attestations': [edition, rights, passage]}
+        result = self.store.record_many(batch, fingerprint(batch))
+        self.assertEqual(result['inserted'], 3)
+        self.assertEqual(self.store.record_many(batch, fingerprint(batch))['already_present'], 3)
+        for bad in (
+                {'schema': batch['schema'], 'attestations': [edition, edition]},
+                {'schema': batch['schema'], 'attestations': [self.passage(fingerprint(edition), self.b),
+                                                           {**rights, 'auto_publish': True}]}):
+            with self.assertRaises(ValueError):
+                self.store.record_many(bad, fingerprint(bad))
+        self.assertEqual(len(self.store.transfer_rows(limit=10)), 3)
+        self.assertIn('passage:missing', self.applicability(self.b)['reasons'])
+        with self.assertRaises(ValueError):
+            self.store.record_many(batch, '0' * 64)
+
+    def test_query_batch_includes_origin_evidence_without_text(self):
+        edition_sha = self.complete_document()
+        self.store.record(self.passage(edition_sha, self.a))
+        self.store.record(self.passage(edition_sha, self.b))
+        request = {'schema': 'wikidebia-documentary-query-1',
+                   'target_origin': ORIGIN, 'target_policy_sha256': POLICY,
+                   'items': [{'id': 'first', 'receipt_sha256': self.a,
+                              'document': self.identity, 'use_sha256': USE_A},
+                             {'id': 'second', 'receipt_sha256': self.b,
+                              'document': self.identity, 'use_sha256': USE_B}]}
+        result = self.store.query_many(request, fingerprint(request), as_of='2026-02-01')
+        self.assertEqual(result['request_sha256'], fingerprint(request))
+        self.assertEqual(set(result['origin_receipts']), {self.a, self.b})
+        self.assertTrue(all(fingerprint(v) == k for k, v in result['origin_receipts'].items()))
+        self.assertEqual([r['applicability']['status'] for r in result['rows']],
+                         ['reviews_available', 'reviews_available'])
+        self.assertNotIn(QUOTE, repr(result))
+        self.assertNotIn(ENGLISH, repr(result))
+        self.assertFalse(result['auto_publish'])
+        with self.assertRaises(ValueError):
+            self.store.query_many(request, '0' * 64, as_of='2026-02-01')
+        duplicate = {**request, 'items': [request['items'][0]] * 2}
+        with self.assertRaises(ValueError):
+            self.store.query_many(duplicate, fingerprint(duplicate), as_of='2026-02-01')
+        self.assertEqual(self.store.query_many(request, fingerprint(request), as_of='2026-02-01'),
+                         result)
+
+
 if __name__ == '__main__':
     unittest.main()
