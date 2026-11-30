@@ -446,7 +446,7 @@ def import_bundle(registry, bundle, expected_sha, *, allow_retained_passages=Fal
     return result
 
 
-def read_private_json(path):
+def read_private_json(path, *, canonical=True):
     # Read a bounded regular file; never unpack a ZIP, load code or copy a DB.
     with path.open('rb') as stream:
         raw = stream.read(MAX_BYTES + 1)
@@ -460,7 +460,7 @@ def read_private_json(path):
             out[key] = value
         return out
     value = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
-    if raw != (encode(value) + '\n').encode('utf-8'):
+    if canonical and raw != (encode(value) + '\n').encode('utf-8'):
         raise ValueError('noncanonical_transfer_json')
     return value
 
@@ -489,9 +489,20 @@ def main(argv=None):
     s.add_argument('--bundle', type=Path, required=True)
     s.add_argument('--sha256', required=True)
     s.add_argument('--allow-retained-passages', action='store_true')
+    s = sub.add_parser('plan-attestations',
+                       help='plan missing documentary reviews for an explicit receipt batch')
+    selection = s.add_mutually_exclusive_group(required=True)
+    selection.add_argument('--receipt-sha256', action='append')
+    selection.add_argument('--record-result', type=Path, action='append')
+    s.add_argument('--target-origin', required=True)
+    s.add_argument('--target-policy-sha256', required=True)
+    s.add_argument('--include-retention', action='store_true')
+    s.add_argument('--out', type=Path, required=True)
     s = sub.add_parser('record-attestations')
     s.add_argument('--batch', type=Path, required=True)
     s.add_argument('--sha256', required=True)
+    s.add_argument('--plan', type=Path)
+    s.add_argument('--plan-sha256')
     s = sub.add_parser('retain-passages',
                        help='record only explicitly permitted exact fragments from private evidence')
     s.add_argument('--batch', type=Path, required=True)
@@ -510,7 +521,9 @@ def main(argv=None):
                           'rights': 'unreviewed', 'auto_publish': False}, sort_keys=True))
         return 0
     if args.state is None:
-        p.error('--state is required for inventory, export and import')
+        p.error('--state is required for registry commands')
+    if args.command == 'record-attestations' and bool(args.plan) != bool(args.plan_sha256):
+        p.error('--plan and --plan-sha256 must be supplied together')
     selection = None
     selection_sha = None
     if args.command in ('inventory', 'export'):
@@ -533,12 +546,35 @@ def main(argv=None):
                 from retained_passages import RetainedPassages
                 result = RetainedPassages(registry).record_many(
                     read_private_json(args.batch), args.sha256)
+            elif args.command == 'plan-attestations':
+                from documentary_preparation import plan_reviews, receipt_keys, request_for, summarize
+                from retained_passages import utc_day
+                # grouped_review prints regular JSON, not canonical bytes.
+                # It contains only the exact receipts from that review result.
+                keys = (args.receipt_sha256 if args.receipt_sha256 is not None else
+                        receipt_keys(read_private_json(path, canonical=False)
+                                     for path in args.record_result))
+                request = request_for(keys, target_origin=args.target_origin,
+                                      target_policy_sha256=args.target_policy_sha256,
+                                      include_retention=args.include_retention)
+                value = plan_reviews(registry, request, as_of=utc_day())
+                out = private_dir(args.out.parent) / args.out.name
+                write_private(out, value)
+                result = summarize(value)
             elif args.command in ('record-attestations', 'query-attestations'):
                 from documentary_attestations import DocumentaryAttestations
-                store = DocumentaryAttestations(registry)
                 if args.command == 'record-attestations':
-                    result = store.record_many(read_private_json(args.batch), args.sha256)
+                    batch = read_private_json(args.batch)
+                    if args.plan:
+                        from documentary_preparation import record_planned_reviews
+                        from retained_passages import utc_day
+                        result = record_planned_reviews(
+                            registry, read_private_json(args.plan), args.plan_sha256,
+                            batch, args.sha256, as_of=utc_day())
+                    else:
+                        result = DocumentaryAttestations(registry).record_many(batch, args.sha256)
                 else:
+                    store = DocumentaryAttestations(registry)
                     from datetime import datetime, timezone
                     value = store.query_many(read_private_json(args.request), args.sha256,
                                              as_of=datetime.now(timezone.utc).date().isoformat())
