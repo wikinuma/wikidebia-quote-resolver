@@ -258,7 +258,13 @@ def main(argv=None):
     apply = sub.add_parser('apply')
     apply.add_argument('--handoff-sha', required=True)
     apply.add_argument('--reply', type=Path, required=True)
+    from documentary_preparation import add_plan_options, plan_options, receipt_keys, write_receipt_plan
+    add_plan_options(apply)
     args = parser.parse_args(argv)
+    try:
+        options = plan_options(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if min(getattr(args, k, 1) for k in
            ('audit_budget', 'budget', 'max_pages', 'max_payload_chars')) < 1:
         parser.error('invalid_processing_limits')
@@ -276,6 +282,9 @@ def main(argv=None):
                 handoff = read_json(state/'translation-handoffs'/args.handoff_sha/'handoff.json')
                 result = apply_handoff_reply(handoff, args.handoff_sha, read_json(args.reply),
                                              registry, fresh, audit)
+                if options is not None:
+                    result['documentary_plan'] = write_receipt_plan(
+                        registry, receipt_keys([result]), state/'outgoing', options)
                 print(json.dumps(result, sort_keys=True))
                 return 0
             request = read_json(args.request)
