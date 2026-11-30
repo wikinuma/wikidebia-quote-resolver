@@ -10,7 +10,7 @@ from prepared_resolution import CANDIDATES, REVIEWED, RETRY, INSUFFICIENT
 from prepare_citations import Campaign
 from test_citation_registry import RAW, QUOTE, ENGLISH, FR, EN, ref, candidate, document, review
 from translation_handoff import (REQUEST, aggregate, apply_handoff_reply,
-                                  prepare_handoff, validate_request)
+                                  prepare_handoff, prepare_wave, validate_request)
 from work_library import WorkLibrary
 
 
@@ -173,3 +173,116 @@ class TranslationHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'packet_binding_mismatch'):
             apply_handoff_reply(result,fingerprint(result),reply,
                                 self.registry,self.raw,self.audit)
+
+    def test_wave_shares_real_auditor_and_pinned_loader_across_batches_and_phases(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from evidence_audit import Auditor
+        from grouped_review import pinned_loader
+
+        class Client:
+            budget = 30
+            def __init__(self):
+                self.requests = 0
+                self.events = []
+            def get(self, url):
+                self.requests += 1
+                if url != EN:
+                    raise AssertionError('Unexpected English source')
+                return ('<html><body><p>' + ENGLISH + '</p></body></html>').encode(), url
+
+        # Build receipts against exactly the same parsed HTML, but the
+        # preparation must make its own fresh read.
+        self.doc = Auditor(Client()).document(EN, 'en')
+        raws = [RAW.replace(QUOTE, 'Synthetic French citation number ' + str(i))
+                for i in range(5)]
+        page = '\n'.join(raws)
+        cand = candidate(self.doc)
+        for i, span in ((0,[0,20]), (1,[21,43]), (3,[0,20]), (3,[21,43])):
+            rf = ref(page,7,i)
+            self.registry.record(page, rf, self.doc, cand,
+                                 review(page,rf,self.doc,cand,'boundary_adjustment',[span]))
+        stale = document(digest='d'*64, blocks=self.doc.blocks)
+        rf = ref(page,7,4)
+        self.registry.record(page,rf,stale,candidate(stale),review(page,rf,stale,candidate(stale)))
+        items = [locked(raw,cid='A0001-C00'+str(i+1)) for i,raw in enumerate(raws)]
+        audit = Auditor(Client())
+        client = Client()
+        loader = pinned_loader(audit.client)
+        outputs = []
+        def persist(handoff):
+            outputs.append(handoff)
+            return aggregate(handoff)
+        def raw_parse(client, api, oldid):
+            client.requests += 1
+            self.assertEqual(oldid,7)
+            return 'Fixture',7,page
+        @contextmanager
+        def retrieve():
+            self.assertEqual(len(outputs), 5)  # all receipt lookups first
+            def search(case):
+                client.requests += 1
+                return self.retrieve(case)
+            yield SimpleNamespace(client=client,retrieve=search)
+        with patch('grouped_review.raw_parse', side_effect=raw_parse) as french:
+            wave = prepare_wave([request(item) for item in items],self.registry,loader,audit,
+                                client,retrieve,persist,lookup_only=False)
+        self.assertEqual(french.call_count,1)
+        self.assertEqual(audit.client.requests,2)  # one French page + one English document
+        self.assertEqual(client.requests,1)
+        self.assertEqual(self.calls,[items[2]['id']])
+        self.assertEqual([h['rows'][0]['state'] for h in outputs],
+                         [REVIEWED,REVIEWED,INSUFFICIENT,INSUFFICIENT,RETRY,CANDIDATES])
+        self.assertEqual(sum(r['fresh_audit_requests'] for r in wave['lookup']),2)
+        self.assertEqual(sum(r['fresh_audit_requests'] for r in wave['search']),0)
+        self.assertEqual(sum(r['retrieval_requests'] for r in wave['lookup']),0)
+        self.assertEqual(len(wave['search']),1)
+        self.assertNotIn(ENGLISH,str(wave))
+        self.assertFalse(wave['auto_publish'])
+
+    def test_wave_prepared_never_opens_retrieval_and_rejects_scope_mismatch(self):
+        client = SimpleNamespace(requests=0,budget=30,events=[])
+        self.audit.client = SimpleNamespace(requests=0,budget=30)
+        def forbidden():
+            self.fail('Prepared wave must not open retrieval')
+        a = request(locked())
+        wave = prepare_wave([a],self.registry,self.raw,self.audit,client,forbidden,
+                            aggregate,lookup_only=True)
+        self.assertEqual(wave['search'],[])
+        self.assertEqual(wave['lookup'][0]['states'],{INSUFFICIENT:1})
+        for bad in ([a,a],[a,{**a,'source_lock_sha256':'b'*64,'items':[locked(cid='A0001-C002')]}]):
+            with self.assertRaisesRegex(ValueError,'scope_mismatch'):
+                prepare_wave(bad,self.registry,self.raw,self.audit,client,forbidden,
+                             aggregate,lookup_only=True)
+        with self.assertRaisesRegex(ValueError,'duplicate_pinned_occurrence'):
+            prepare_wave([a,request(locked(cid='A0001-C002'))],self.registry,self.raw,
+                         self.audit,client,forbidden,aggregate,lookup_only=True)
+        duplicate_batch = request(locked(),locked(cid='A0001-C002'))
+        with self.assertRaisesRegex(ValueError,'duplicate_pinned_occurrence'):
+            prepare_wave([duplicate_batch,request(locked(cid='A0001-C003'))],
+                         self.registry,self.raw,self.audit,client,forbidden,aggregate,lookup_only=True)
+
+    def test_wave_search_does_not_replace_a_newly_present_unvalidated_receipt(self):
+        from contextlib import contextmanager
+        client = SimpleNamespace(requests=0,budget=30,events=[])
+        self.audit.client = SimpleNamespace(requests=0,budget=30)
+        @contextmanager
+        def retrieve():
+            stale = document(digest='d'*64)
+            rf = ref(RAW,7)
+            cand = candidate(stale)
+            self.registry.record(RAW,rf,stale,cand,review(RAW,rf,stale,cand))
+            def forbidden(case):
+                self.fail('Must not search over a newly recorded stale receipt')
+            yield SimpleNamespace(client=client,retrieve=forbidden)
+        outputs = []
+        def persist(handoff):
+            outputs.append(handoff)
+            return aggregate(handoff)
+        wave = prepare_wave([request(locked())],self.registry,self.raw,self.audit,
+                            client,retrieve,persist,lookup_only=False)
+        self.assertEqual(len(wave['search']),1)
+        self.assertEqual(outputs[1]['rows'][0]['state'],RETRY)
+        self.assertNotIn('published_passage',outputs[1]['rows'][0])
+        self.assertEqual(client.requests,0)
+

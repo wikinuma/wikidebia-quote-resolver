@@ -205,8 +205,14 @@ class CitationRegistry:
                 'receipt':chosen,'receipt_count':len(entries),
                 'rights':'unreviewed','auto_publish':False}
 
-    def reconstruct(self,raw_page,ref,doc):
-        """Private materialization only; never claim that doc is freshly read."""
+    def reconstruct(self,raw_page,ref,doc,*,retained=None):
+        """Private materialization only; never claim that doc is freshly read.
+
+        A separately authorised retained passage can avoid repeated extraction
+        of the exact fragments. The source identity, chosen receipt and entire
+        freshly supplied document must still match; no cache hit can replace
+        those checks or make a new publication-rights decision.
+        """
         try:
             preferred=document_identity(doc)
         except (AttributeError, TypeError, ValueError):
@@ -218,6 +224,19 @@ class CitationRegistry:
         try:
             check_target(doc,entry['target'])
             source=source_identity(raw_page,ref)
+            cached=None
+            if retained is not None:
+                try:
+                    cached=retained.load(entry['entry_sha256'])
+                except (ValueError,KeyError,TypeError):
+                    # Corrupt cache data is never used; the independently
+                    # supplied document remains the authoritative fallback.
+                    cached=None
+            if cached is not None:
+                return {**result,'status':'reviewed_passage_reconstructed',
+                        'fragments':cached,'new_semantic_review':False,
+                        'fresh_read_not_established_here':True,
+                        'editorial_review_required':True,'rights':'unreviewed','auto_publish':False}
             lo=entry['target']['char_start']
             ranges=[[f['char_start']-lo,f['char_end']-lo] for f in entry['fragments']]
             if selected_fragments(source,entry['target'],doc,entry['decision'],ranges)!=entry['fragments']:

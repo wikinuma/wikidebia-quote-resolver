@@ -480,3 +480,86 @@ class CampaignTests(unittest.TestCase):
         self.assertIsNone(self.c.new_alternative_edition('1',entries))
         self.c.record('1',INSUFFICIENT,{'result':result})
         self.assertIsNone(self.c.new_alternative_edition('1',entries))
+
+    def test_documentary_plan_one_per_successful_wave_and_retry_without_reads(self):
+        import json
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from prepare_citations import execute
+
+        self.stage('1', '2', '3')
+        pairs = self.c.prepare_many(self.raw, self.audit, packets=3, limit=1)
+        self.assertEqual(len(pairs), 3)
+        replies = [self.reply(d, p) for d, p in pairs]
+        replies[1]['decisions'] = []  # rejected independently
+        replies[2]['decisions'][0].update(decision='boundary_adjustment',
+                                          ranges=[[21,43]])
+        root = Path(self.tmp.name)
+        reply_path = root / 'wave.json'
+        reply_path.write_text(json.dumps(replies))
+        args = argparse.Namespace(command='apply-many', reply=reply_path, audit_budget=10,
+                                  documentary_policy_sha256='b'*64)
+
+        def invoke(audit, loader):
+            with patch('prepare_citations.load_inventory', return_value=self.inv), \
+                    patch('prepare_citations.Auditor', return_value=audit), \
+                    patch('prepare_citations.PilotClient'), \
+                    patch('prepare_citations.pinned_loader', return_value=loader), \
+                    redirect_stdout(StringIO()) as output:
+                self.assertEqual(execute(args, root, self.lib), 1)
+            return json.loads(output.getvalue().splitlines()[0])
+
+        self.audit.client = SimpleNamespace()
+        first = invoke(self.audit, self.raw)
+        self.assertEqual(first['statuses'], {'applied': 2, 'rejected': 1})
+        summary = first['documentary_plan']
+        self.assertEqual(summary['receipts'], 2)
+        self.assertEqual(summary['documents'], 1)
+        self.assertEqual(summary['missing_by_kind'],
+                         {'edition': 1, 'rights_document': 1, 'passage': 2})
+        path = Path(summary['plan_path'])
+        self.assertEqual(path.stat().st_mode & 0o077, 0)
+        plan = json.loads(path.read_text())
+        self.assertEqual(fingerprint(plan), summary['plan_sha256'])
+        self.assertEqual({r['entry']['review_packet_sha256'] for r in plan['receipts'].values()},
+                         {pairs[0][0], pairs[2][0]})
+        self.assertNotIn(ENGLISH, path.read_text())
+        self.assertEqual(self.c.latest('2')[0], AWAITING)
+
+        def forbidden(*args, **kwargs):
+            self.fail('Applied packet retry must not read the sources')
+        retry_audit = SimpleNamespace(client=SimpleNamespace(), document=forbidden, publication={})
+        before = self.c.summary()
+        path.unlink()  # interruption after receipt commit but before plan delivery
+        again = invoke(retry_audit, forbidden)
+        self.assertEqual(again['statuses'], {'already_applied': 2, 'rejected': 1})
+        self.assertEqual(again['documentary_plan'], summary)
+        self.assertEqual(json.loads(path.read_text()), plan)
+        self.assertEqual(self.c.summary(), before)
+        self.assertEqual(invoke(retry_audit, forbidden)['documentary_plan'], summary)
+
+    def test_documentary_options_are_explicit_and_invalid_policy_rejected(self):
+        from documentary_preparation import plan_options
+        self.assertIsNone(plan_options(argparse.Namespace()))
+        with self.assertRaises(ValueError):
+            plan_options(argparse.Namespace(documentary_retention=True))
+        with self.assertRaises(ValueError):
+            plan_options(argparse.Namespace(documentary_policy_sha256='invalid'))
+        self.assertEqual(plan_options(argparse.Namespace(documentary_policy_sha256='a'*64,
+                                                          documentary_retention=True)),
+                         {'target_origin': 'https://en.wikidebates.org',
+                          'target_policy_sha256': 'a'*64, 'include_retention': True})
+
+    def test_documentary_recovery_refuses_unapplied_or_altered_reply(self):
+        self.stage('1')
+        digest, packet = self.c.prepare(self.raw, self.audit)
+        reply = self.reply(digest, packet)
+        with self.assertRaisesRegex(ValueError, 'not_identically_applied'):
+            self.c.documentary_receipts(reply)
+        result = self.c.apply(reply, self.raw, self.audit)
+        self.assertEqual(self.c.documentary_receipts(reply),
+                         [result['receipts'][0]['entry_sha256']])
+        with self.assertRaisesRegex(ValueError, 'not_identically_applied'):
+            self.c.documentary_receipts(dict(reply, reviewer='Changed'))
+
