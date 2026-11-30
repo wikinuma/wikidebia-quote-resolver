@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, urljoin
 
 import requests
 from bs4 import BeautifulSoup
+from external_documents import external_provider, validate_http
 
 ROOT = Path(__file__).resolve().parent
 API = {lang: f'https://wikirouge.net/texts/{lang}/w/api.php' for lang in ('fr', 'en')}
@@ -32,6 +33,8 @@ def norm(s):
 
 
 def valid_url(url):
+    if external_provider(url):
+        return True
     p = urlsplit(url)
     try:
         return p.scheme == 'https' and p.hostname in HOSTS and not p.username and not p.password and p.port in (None, 443)
@@ -53,12 +56,21 @@ class Client:
 
     def get(self, url, params=None):
         if not valid_url(url): raise ValueError(f'URL not allowed: {url}')
-        url = requests.Request('GET', url, params=sorted((params or {}).items())).prepare().url
+        external = external_provider(url)
+        if external and params:
+            raise ValueError('external_query_not_allowed')
+        prepared = requests.Request('GET', url, params=sorted((params or {}).items())).prepare().url
+        if external and prepared != url:
+            raise ValueError('external_url_changed')
+        url = prepared
         key = self.cache / (sha(url.encode()) + '.json')
         if key.exists():
             try:
                 c = json.loads(key.read_text()); body = base64.b64decode(c['body'], validate=True)
-                if c['request_url'] == url and valid_url(c['url']) and c['sha256'] == sha(body) and 0 <= time.time()-c['at'] <= self.ttl:
+                if (c['request_url'] == url and valid_url(c['url']) and c['sha256'] == sha(body)
+                        and 0 <= time.time()-c['at'] <= self.ttl
+                        and (not external_provider(c['url']) if not external else
+                             c['url']==url and c.get('external_html_v1') is True)):
                     self.hits += 1; return body, c['url']
             except (ValueError, KeyError, TypeError, OSError): pass
         request_url = url
@@ -71,7 +83,10 @@ class Client:
                 session.trust_env = False
                 with session.get(url, headers={'User-Agent':'WikidebiaQuoteResolver/0.1 (public research; no writes)'}, timeout=(5, 15), allow_redirects=False, stream=True) as r:
                     if r.status_code in (301,302,303,307,308):
-                        url = urljoin(url, r.headers['Location']); continue
+                        next_url = urljoin(url, r.headers['Location'])
+                        if external or external_provider(next_url):
+                            raise ValueError('external_redirect_not_allowed')
+                        url = next_url; continue
                     r.raise_for_status()
                     if r.status_code != 200: raise RuntimeError(f'Unexpected status {r.status_code}')
                     chunks=[]; size=0
@@ -81,8 +96,14 @@ class Client:
                         if size > MAX_BYTES: raise RuntimeError('response too large')
                         chunks.append(chunk)
                     body=b''.join(chunks)
+                    if external:
+                        if r.url != request_url:
+                            raise ValueError('external_url_changed')
+                        validate_http(body,request_url,r.headers.get('Content-Type',''))
             if not body: raise RuntimeError('empty response')
             data={'request_url':request_url,'url':url,'at':time.time(),'sha256':sha(body),'body':base64.b64encode(body).decode('ascii')}
+            if external:
+                data['external_html_v1']=True
             tmp=key.with_suffix('.tmp'); tmp.write_text(json.dumps(data)); tmp.replace(key)
             return body, url
         raise RuntimeError('too many redirects')

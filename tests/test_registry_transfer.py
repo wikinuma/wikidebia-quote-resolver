@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ from prepared_resolution import CANDIDATES, REVIEWED, RETRY, INSUFFICIENT
 from prepare_citations import Campaign
 from registry_transfer import (build_selection, export_bundle, import_bundle, inventory,
                                read_private_json, selection_keys)
-from test_citation_registry import RAW, QUOTE, ENGLISH, FR, ref, candidate, document, review
+from test_citation_registry import RAW, QUOTE, ENGLISH, FR, EN, ref, candidate, document, review
 from test_translation_handoff import locked, request
 from translation_handoff import prepare_handoff
 from work_library import WorkLibrary
@@ -249,3 +250,160 @@ class RegistryTransferTests(unittest.TestCase):
         malformed = {**value, 'selectors': value['selectors']*2}
         with self.assertRaises(ValueError):
             selection_keys(malformed, fingerprint(malformed))
+
+
+
+class ExternalDocumentTests(unittest.TestCase):
+    """Synthetic HTML through the real auditor, registry and transfer APIs."""
+
+    def ws(self, revision=11985554, scan='Lenin_-_The_State_and_Revolution.pdf', marker='\u200b'):
+        return (f'<html><head><meta property="mw:revisionId" content="{revision}"></head>'
+                '<body><div class="mw-parser-output"><div class="prp-pages-output">'
+                f'<p>Example <span class="ws-pagenum" data-page-name="{scan}/42">{marker}</span>'
+                'sentence.</p></div></div></body></html>').encode()
+
+    def html(self, author='Karl Kautsky', text='Example <em>sentence</em>.'):
+        return (f'<html><head><meta charset="utf-8"><title>The Capitalist Class</title></head>'
+                f'<body><h1>The Capitalist Class</h1><p>{author}</p><div class="entry-content">'
+                f'<p>{text}</p></div></body></html>').encode()
+
+    def test_external_exact_urls_only(self):
+        from external_documents import WIKISOURCE, EDITORIAL
+        from evidence_audit import document_provider
+        from resolver import valid_url
+        self.assertEqual(len(WIKISOURCE)+len(EDITORIAL),9)
+        for url in [*WIKISOURCE,*EDITORIAL]:
+            self.assertTrue(valid_url(url))
+            self.assertIn(document_provider(url,'en'),('wikisource-proofread','editorial-html'))
+            with self.assertRaises(ValueError):
+                document_provider(url,'fr')
+            for bad in (url+'?q=x',url+'#x',url+'extra',url.replace('https://','http://'),
+                        url.replace('https://','https://user@')):
+                self.assertFalse(valid_url(bad))
+                with self.assertRaises(ValueError):
+                    document_provider(bad,'en')
+        self.assertFalse(valid_url('https://en.wikisource.org/wiki/Anything'))
+        self.assertFalse(valid_url('https://marxist.com/classics-in-defence-of-marxism/all-pages.htm'))
+        self.assertEqual(document_provider(EN,'en'),'mia')
+
+    def test_proofread_extraction(self):
+        from external_documents import WIKISOURCE, WS_BASE, extract_document
+        for url,revision in WIKISOURCE.items():
+            blocks,actual,meta=extract_document(self.ws(revision),url)
+            self.assertEqual(blocks,['Example sentence.'])
+            self.assertEqual(actual,revision)
+            self.assertEqual(meta['scan_pages_observed'],[42])
+            self.assertFalse(meta['transcluded_page_revisions_pinned'])
+        for body in (self.ws(1),self.ws(scan='Other.pdf'),self.ws(marker='words'),
+                     self.ws().replace(b'/42"',b'/121"'),
+                     self.ws().replace(b'prp-pages-output',b'other'),
+                     self.ws().replace(b'sentence.',b'sentence.\xe2\x80\x8b')):
+            with self.assertRaises(ValueError):
+                extract_document(body,WS_BASE+'3')
+
+    def test_editorial_extraction_and_encoding(self):
+        from external_documents import SPGB_CAPITAL, WL_MAG, extract_document, validate_http
+        blocks,rev,meta=extract_document(self.html(text='Example <em>sentence</em>!'),SPGB_CAPITAL)
+        self.assertEqual(blocks,['Example sentence!'])
+        self.assertIsNone(rev)
+        self.assertTrue(meta['documentary_provenance_review_required'])
+        for body in (self.html(author='Wrong author'),
+                     self.html().replace(b'</body>',b'<div class="entry-content">duplicate</div></body>')):
+            with self.assertRaises(ValueError):
+                extract_document(body,SPGB_CAPITAL)
+        body='<html><body><h1>Kautsky</h1><p>Caf\u00e9.</p></body></html>'.encode('cp1252')
+        blocks,_,meta=extract_document(body,WL_MAG)
+        self.assertIn('Caf\u00e9.',blocks[0])
+        self.assertEqual(meta['encoding_basis'],'legacy_fallback_unconfirmed')
+        validate_http(body,WL_MAG,'text/html; charset=windows-1252')
+        for content_type in ('text/html; charset=utf-8','application/pdf'):
+            with self.assertRaises(ValueError):
+                validate_http(body,WL_MAG,content_type)
+
+    def test_client_external_redirect_and_cache(self):
+        from unittest.mock import patch, MagicMock
+        from external_documents import SPGB_CAPITAL
+        from resolver import Client, sha
+        from pilot_full import PilotClient
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            client=Client(root,budget=3,delay=0)
+            response=MagicMock()
+            response.__enter__.return_value=response
+            response.status_code=302
+            response.headers={'Location':EN}
+            session=MagicMock()
+            session.__enter__.return_value=session
+            session.get.return_value=response
+            with patch('resolver.requests.Session',return_value=session):
+                with self.assertRaisesRegex(ValueError,'external_redirect_not_allowed'):
+                    client.get(SPGB_CAPITAL)
+                with self.assertRaisesRegex(ValueError,'external_query_not_allowed'):
+                    client.get(SPGB_CAPITAL,{'q':'x'})
+                self.assertEqual(session.get.call_count,1)
+                response.status_code=200
+                response.url=SPGB_CAPITAL
+                response.headers={'Content-Type':'text/html; charset=utf-8'}
+                body=self.html()
+                response.iter_content.return_value=iter([body])
+                self.assertEqual(client.get(SPGB_CAPITAL),(body,SPGB_CAPITAL))
+                self.assertEqual(client.get(SPGB_CAPITAL),(body,SPGB_CAPITAL))
+                self.assertEqual(session.get.call_count,2)
+            cache=root/(sha(SPGB_CAPITAL.encode())+'.json')
+            row=json.loads(cache.read_text())
+            self.assertIs(row['external_html_v1'],True)
+            self.assertEqual(PilotClient(root,offline=True).get(SPGB_CAPITAL),(body,SPGB_CAPITAL))
+            del row['external_html_v1']
+            cache.write_text(json.dumps(row))
+            with self.assertRaisesRegex(RuntimeError,'invalid_external_cache_entry'):
+                PilotClient(root,offline=True).get(SPGB_CAPITAL)
+
+    def roundtrip(self,url,body):
+        from evidence_audit import Auditor
+        from citation_registry import passage_identity
+        calls=[]
+        def get(u):
+            calls.append(u)
+            return body,u
+        audit=Auditor(SimpleNamespace(get=get))
+        doc=audit.document(url,'en')
+        self.assertNotIsInstance(doc,dict)
+        self.assertIs(audit.document(url,'en'),doc)
+        self.assertEqual(calls,[url])
+        self.assertFalse(audit.publication[('en',url)]['reuse_authorized'])
+        with TemporaryDirectory() as tmp, WorkLibrary(Path(tmp)/'a.sqlite3') as a, WorkLibrary(Path(tmp)/'b.sqlite3') as b:
+            src,dst=CitationRegistry(a.db),CitationRegistry(b.db)
+            rf=ref(RAW,7); c=candidate(doc)
+            src.record(RAW,rf,doc,c,review(RAW,rf,doc,c))
+            bundle=export_bundle(src)
+            self.assertEqual(len(bundle['entries']),1)
+            self.assertEqual(import_bundle(dst,bundle,fingerprint(bundle))['inserted'],1)
+            self.assertEqual(import_bundle(dst,bundle,fingerprint(bundle))['already_present'],1)
+            got=dst.reconstruct(RAW,rf,doc)
+            self.assertEqual(got['status'],'reviewed_passage_reconstructed')
+            self.assertEqual(got['fragments'][0]['text'],doc.blocks[0])
+            self.assertEqual(got['rights'],'unreviewed')
+            self.assertFalse(got['auto_publish'])
+            retr=SimpleNamespace(client=SimpleNamespace(events=[]),
+                                 retrieve=lambda case:self.fail('unexpected retrieval'))
+            result=prepare_handoff(request(locked()),dst,retr,lambda *args:RAW,audit,search_missing=False)
+            self.assertEqual(result['rows'][0]['state'],REVIEWED)
+            self.assertEqual(result['rows'][0]['published_passage']['fragments'][0]['text'],doc.blocks[0])
+            # Same visible text and same chapter revision are insufficient.
+            changed=Auditor(SimpleNamespace(get=lambda u:(body+b'<!--changed-->',u))).document(url,'en')
+            self.assertNotIsInstance(changed,dict)
+            self.assertEqual(changed.blocks,doc.blocks)
+            self.assertEqual(dst.reconstruct(RAW,rf,changed)['status'],'target_evidence_changed')
+            c2=candidate(changed)
+            src.record(RAW,rf,changed,c2,review(RAW,rf,changed,c2))
+            rows=export_bundle(src)['entries']
+            self.assertEqual(len({passage_identity(row['entry']) for row in rows}),2)
+            self.assertEqual(src.lookup(RAW,rf)['status'],'ambiguous_reviewed_passages')
+
+    def test_wikisource_registry_transfer_and_prepared_reuse(self):
+        from external_documents import WS_BASE
+        self.roundtrip(WS_BASE+'3',self.ws())
+
+    def test_editorial_registry_transfer_and_prepared_reuse(self):
+        from external_documents import SPGB_CAPITAL
+        self.roundtrip(SPGB_CAPITAL,self.html())

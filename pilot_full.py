@@ -13,6 +13,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 import requests
 from bs4 import BeautifulSoup,NavigableString
 from resolver import API, WD_API, ROOT, Client, Document, norm, clean, sha, valid_url, MAX_BYTES, RequestBudgetExceeded
+from external_documents import external_provider
 from alignment import exact_occurrences, text_and_starts, tokens_with_offsets, OMISSION
 from compare import compare_methods, evaluation, page_pairs
 from embedding import LocalEncoder
@@ -136,7 +137,10 @@ class PilotClient(Client):
 
     def get(self,url,params=None):
         if not valid_url(url): raise ValueError(f'URL not allowed: {url}')
+        external=external_provider(url)
+        if external and params: raise ValueError('external_query_not_allowed')
         prepared=requests.Request('GET',url,params=sorted((params or {}).items())).prepare().url
+        if external and prepared!=url: raise ValueError('external_url_changed')
         event={'request_url':prepared}
         self.events.append(event)
         before=self.hits
@@ -169,6 +173,9 @@ class PilotClient(Client):
                 final=c['url']
                 if c['request_url']!=prepared or not valid_url(final) or sha(body)!=c['sha256'] or not 0<len(body)<=MAX_BYTES:
                     raise RuntimeError('invalid_offline_cache_entry')
+                if ((external and (final!=prepared or c.get('external_html_v1') is not True))
+                        or (not external and external_provider(final))):
+                    raise RuntimeError('invalid_external_cache_entry')
                 if expected and (expected['sha256']!=sha(body) or expected['final_url']!=final):
                     raise RuntimeError('replay_response_mismatch')
                 self.hits+=1
