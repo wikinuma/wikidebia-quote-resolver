@@ -55,6 +55,95 @@ def request_for(receipts, *, target_origin, target_policy_sha256, include_retent
     return value
 
 
+
+def add_plan_options(parser):
+    """Opt-in at the trusted caller, never in the review reply itself."""
+    parser.add_argument('--documentary-policy-sha256',
+                        help='prepare missing documentary tasks under this trusted target policy')
+    parser.add_argument('--documentary-target-origin', default='https://en.wikidebates.org')
+    parser.add_argument('--documentary-retention', action='store_true',
+                        help='also plan separate explicit retention reviews')
+
+
+def plan_options(args):
+    policy = getattr(args, 'documentary_policy_sha256', None)
+    retention = getattr(args, 'documentary_retention', False)
+    origin = getattr(args, 'documentary_target_origin', 'https://en.wikidebates.org')
+    if policy is None:
+        if retention or origin != 'https://en.wikidebates.org':
+            raise ValueError('documentary_options_require_target_policy')
+        return None
+    value = {'target_origin': origin, 'target_policy_sha256': policy,
+             'include_retention': retention}
+    request_for([], **value)
+    return value
+
+
+def write_receipt_plan(registry, receipts, directory, options):
+    """Emit one private, content-addressed plan; retries need no new review."""
+    from grouped_review import private_dir, write_private
+    from retained_passages import utc_day
+    request = request_for(receipts, **options)
+    plan = plan_reviews(registry, request, as_of=utc_day())
+    summary = summarize(plan)
+    directory = private_dir(directory)
+    path = directory / ('documentary-plan-' + summary['plan_sha256'] + '.json')
+    raw = (encode(plan) + '\n').encode('utf-8')
+    if path.is_symlink():
+        raise ValueError('documentary_plan_path_not_regular')
+    if path.exists():
+        if (not path.is_file() or path.stat().st_mode & 0o077
+                or path.stat().st_size != len(raw) or path.read_bytes() != raw):
+            raise ValueError('stored_documentary_plan_changed')
+    else:
+        write_private(path, plan)
+    return {**summary, 'plan_path': str(path)}
+
+
+def applied_packet_receipts(registry, packet, reply):
+    """Recover receipts for an *explicitly applied* packet, without new reads.
+
+    The campaign caller first authenticates the stored packet and the identical
+    applied reply. This recovers only the exact accepted receipts, not a
+    historical inventory, preferred edition or newly chosen correspondence.
+    """
+    from citation_registry import DECISIONS
+    from registry_transfer import validate_entry
+    import json
+    if fingerprint(packet) != reply['packet_sha256']:
+        raise ValueError('documentary_applied_packet_mismatch')
+    keys = set()
+    for decision in reply['decisions']:
+        if decision['decision'] not in DECISIONS:
+            continue
+        source = packet['sources'][decision['id']]
+        occurrence = source['occurrences'][0]['ref']
+        target = packet['targets'][decision['candidate']]
+        spans = [(target['char_start'] + lo, target['char_start'] + hi)
+                 for lo, hi in decision['ranges']]
+        matches = []
+        for key, raw in registry.db.execute(
+                'SELECT entry_sha256,entry FROM prepared_citations_v1 WHERE source_key=?',
+                (source['source_key'],)):
+            entry = json.loads(raw)
+            if (entry.get('review_packet_sha256') != reply['packet_sha256']
+                    or entry.get('reviewer') != reply['reviewer']
+                    or entry.get('decision') != decision['decision']
+                    or entry.get('target') != target):
+                continue
+            if (entry['source']['occurrence'] !=
+                    {k: occurrence[k] for k in ('revision', 'template_index', 'template_sha256')}
+                    or [(f['char_start'], f['char_end']) for f in entry['fragments']] != spans):
+                continue
+            if validate_entry(key, entry) != source['source_key'] or encode(entry) != raw:
+                raise ValueError('documentary_applied_receipt_corrupt')
+            matches.append(key)
+        if len(matches) != 1:
+            raise ValueError('documentary_applied_receipt_missing_or_ambiguous')
+        keys.add(matches[0])
+    return sorted(keys)
+
+
 def validate_request(value):
     fields(value, {'schema', 'receipt_sha256s', 'target_origin',
                    'target_policy_sha256', 'include_retention'})
