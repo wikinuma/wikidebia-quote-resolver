@@ -12,7 +12,8 @@ from alignment_store import document_identity, encode
 from citation_registry import CitationRegistry, fingerprint
 from documentary_attestations import COMMON_EDITION_FIELDS, DocumentaryAttestations, SCHEMA
 from documentary_preparation import (
-    BATCH, plan_reviews, receipt_keys, record_planned_reviews, request_for, summarize,
+    BATCH, REPLY, expand_reply, plan_reviews, receipt_keys, record_planned_reply,
+    record_planned_reviews, request_for, summarize,
 )
 from registry_transfer import main
 from test_citation_registry import RAW, QUOTE, ENGLISH, candidate, document, ref, review
@@ -226,6 +227,65 @@ class DocumentaryPreparationTests(unittest.TestCase):
         self.assertEqual(self.plan([])['tasks'], {})
         with self.assertRaises(ValueError):
             receipt_keys([{'recorded': 1, 'receipts': [], 'rights': 'unreviewed', 'auto_publish': False}])
+
+
+    def compact_reply(self, plan, rows):
+        from documentary_attestations import scope_key
+        result = []
+        for row in rows:
+            decision = deepcopy(row['decision'])
+            if row['scope']['kind'] == 'passage':
+                del decision['edition_attestation_sha256']
+            result.append({'task_sha256': scope_key(row['document'], row['scope']),
+                           'review': row['review'], 'decision': decision})
+        return {'schema': REPLY, 'plan_sha256': fingerprint(plan), 'reviews': result}
+
+    def test_compact_reply_derives_exact_scope_origin_and_edition_digest(self):
+        plan = self.plan()
+        edition = self.edition(plan)
+        passage = self.passage(plan, self.a['entry_sha256'], fingerprint(edition), '12')
+        reply = self.compact_reply(plan, [passage, self.rights(plan), edition])
+        before = deepcopy(reply)
+        batch = expand_reply(plan, fingerprint(plan), reply, fingerprint(reply))
+        self.assertEqual({fingerprint(v) for v in batch['attestations']},
+                         {fingerprint(v) for v in (passage, self.rights(plan), edition)})
+        result = record_planned_reply(self.registry, plan, fingerprint(plan), reply,
+                                      fingerprint(reply), as_of=DAY)
+        self.assertEqual(result['inserted'], 3)
+        self.assertEqual(result['remaining_missing_by_kind'], {'passage': 1})
+        self.assertEqual(reply, before)
+
+    def test_compact_reply_requires_actual_review_and_exact_edition(self):
+        plan = self.plan()
+        edition = self.edition(plan)
+        passage = self.passage(plan, self.a['entry_sha256'], fingerprint(edition), '12')
+        reply = self.compact_reply(plan, [passage])
+        with self.assertRaisesRegex(ValueError, 'edition_required'):
+            expand_reply(plan, fingerprint(plan), reply, fingerprint(reply))
+        reply = self.compact_reply(plan, [edition, passage])
+        del reply['reviews'][1]['decision']['full_meaning_and_boundaries_confirmed']
+        with self.assertRaises(ValueError):
+            record_planned_reply(self.registry, plan, fingerprint(plan), reply,
+                                 fingerprint(reply), as_of=DAY)
+        self.assertEqual(self.count(), 0)
+
+    def test_compact_reply_cli_with_already_reviewed_edition(self):
+        first = self.plan()
+        edition = self.edition(first)
+        self.apply(first, [edition, self.rights(first)])
+        plan = self.plan()
+        passage = self.passage(plan, self.b['entry_sha256'], fingerprint(edition), '28')
+        reply = self.compact_reply(plan, [passage])
+        plan_path, reply_path = self.root / 'plan.json', self.root / 'reply.json'
+        for path, value in ((plan_path, plan), (reply_path, reply)):
+            path.write_text(encode(value) + '\n')
+            path.chmod(0o600)
+        with redirect_stdout(StringIO()) as out:
+            main(['--state', str(self.root), 'record-attestations',
+                  '--plan', str(plan_path), '--plan-sha256', fingerprint(plan),
+                  '--reply', str(reply_path), '--sha256', fingerprint(reply)])
+        self.assertEqual(json.loads(out.getvalue())['inserted'], 1)
+        self.assertEqual(self.count(), 3)
 
 
 if __name__ == '__main__':
