@@ -87,3 +87,37 @@ La sélection ne certifie pas l'existence d'une occurrence à la révision
 annoncée; le handoff la vérifie toujours avant l'utilisation d'un reçu.
 Une sélection partielle ou une absence de résultat n'est jamais une preuve
 d'absence d'une traduction publiée.
+
+## Instantané enrichi (v2, expérimental et opt-in)
+
+Le format v1 reste le défaut, sans changement d'octets ni de sélection. Le
+format v2 ajoute à la liste complète des reçus une liste canonique
+`documentary_attestations`. Les deux sont importées dans la même transaction
+SQLite. Chaque attestation doit avoir son reçu d'origine dans l'instantané,
+et l'identité du document anglais doit correspondre exactement à ce reçu.
+Les décisions concurrentes, défavorables et expirées sont conservées. Un
+import répété n'ajoute aucun doublon; un import v1 ultérieur n'efface rien.
+
+    python registry_transfer.py --state "$CAMPAIGN_STATE" export --include-attestations --out "$PRIVATE/enriched.json"
+    python registry_transfer.py --state "$CODEX_STATE" import --bundle "$PRIVATE/enriched.json" --sha256 "$SHA"
+
+Cette option concerne seulement les instantanés complets. L'export sélectif
+et incrémental reste v1; ne pas le combiner avec l'option enrichie. La limite
+de 50 000 entrées couvre désormais le total reçus + attestations pour v2;
+la limite de 64 Mio reste identique. Le champ global `rights=unreviewed`
+continue à décrire les reçus linguistiques, pas à décider des droits des
+citations: les nouvelles attestations sont des preuves séparées.
+
+L'option suppose une décision autorisant le transfert de ces métadonnées
+privées par un canal authentifié. Les notes d'attestation doivent rester
+factuelles, sans passage de citation, contenu intégral de source, secret
+ni donnée personnelle inutile. Ne pas publier ces fichiers dans Git ou
+comme artefacts CI. Le déploiement du transport chiffré du kit reste v1
+jusqu'à sa migration coordonnée; ce changement ne suffit pas à activer la
+v2 sur le serveur ou dans Codex. Le client devra valider les deux formats,
+conserver l'authentification et la fraîcheur, et inclure les attestations
+dans tout contrôle d'import identique avant de pouvoir le court-circuiter.
+
+Le transfert ne valide pas la vérité des attestations, ne reconstitue pas
+les citations et n'autorise aucune publication. La recherche anticipée,
+le routage MIA et les vérifications par occurrence restent inchangés.
