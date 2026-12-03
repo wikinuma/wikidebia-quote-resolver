@@ -3,7 +3,9 @@
 This is a private, text-free view of the existing registry, not a new
 campaign or a review engine. A plan never attests anything by itself.
 It can be built directly from the receipts returned by grouped_review.
-Only exact document identity is shared; passage/retention stay receipt-bound.
+Stored decisions remain bound to exact documents. A compact reply may share
+an explicit review across several document tasks; passage/retention stay
+receipt-bound.
 """
 from collections import Counter
 from copy import deepcopy
@@ -272,6 +274,66 @@ def summarize(plan):
 
 
 
+def _expand_review_rows(plan, rows):
+    """Expand explicitly covered chapters into the existing exact task rows.
+
+    The editor identifies every reviewed document through the plan task and
+    its exact URL. No URL prefix, author, title, inferred license, or previous
+    passage approval can add another document to this group.
+    """
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('invalid_documentary_reply_row')
+        if 'task_sha256s' not in row:
+            yield row
+            continue
+        fields(row, {'task_sha256s', 'reviewed_target_urls', 'review', 'decision'})
+        ids, urls = row['task_sha256s'], row['reviewed_target_urls']
+        if (not isinstance(ids, list) or not 2 <= len(ids) <= MAX_ENTRIES
+                or not isinstance(urls, list) or len(urls) != len(ids)
+                or any(not isinstance(url, str) for url in urls)):
+            raise ValueError('invalid_documentary_shared_targets')
+        keys = [require_digest(key) for key in ids]
+        if len(set(keys)) != len(keys) or len(set(urls)) != len(urls):
+            raise ValueError('invalid_documentary_shared_targets')
+        tasks = [plan['tasks'].get(key) for key in keys]
+        if any(task is None or task['status'] != 'missing' for task in tasks):
+            raise ValueError('documentary_reply_outside_plan')
+        kinds = {task['scope']['kind'] for task in tasks}
+        if len(kinds) != 1 or not kinds <= {'edition', 'rights_document'}:
+            raise ValueError('documentary_shared_scope_not_allowed')
+        kind = next(iter(kinds))
+        docs = [plan['documents'][task['document_sha256']] for task in tasks]
+        if {doc['url'] for doc in docs} != set(urls):
+            raise ValueError('documentary_shared_target_url_mismatch')
+        # The supplied URLs are explicit evidence of reviewed membership, not
+        # a discovery mechanism. Keep common evidence plus the exact chapter
+        # in each stored review rather than copying all chapter URLs N times.
+        review, decision = row['review'], row['decision']
+        if (not isinstance(review, dict) or not isinstance(review.get('evidence_urls'), list)
+                or not review['evidence_urls']
+                or any(not isinstance(url, str) for url in review['evidence_urls'])
+                or len(set(review['evidence_urls'])) != len(review['evidence_urls'])
+                or not isinstance(decision, dict)):
+            raise ValueError('invalid_documentary_shared_review')
+        if kind == 'edition' and (not isinstance(decision.get('metadata'), dict)
+                                  or 'link' in decision['metadata']):
+            raise ValueError('documentary_shared_edition_link_is_mechanical')
+        if kind == 'rights_document' and (
+                decision.get('status') != 'reuse_reviewed'
+                or decision.get('basis') not in
+                   {'public_domain', 'compatible_license', 'explicit_permission'}
+                or decision.get('all_passages_covered') is not True):
+            raise ValueError('documentary_shared_rights_scope_not_allowed')
+        for key, doc in zip(keys, docs):
+            specific = deepcopy(decision)
+            if kind == 'edition':
+                specific['metadata']['link'] = doc['url']
+            evidence = deepcopy(review)
+            evidence['evidence_urls'] = list(dict.fromkeys(review['evidence_urls'] + [doc['url']]))
+            yield {'task_sha256': key, 'review': evidence, 'decision': specific}
+
+
 def expand_reply(plan, plan_sha, reply, reply_sha):
     """Assemble immutable identity fields mechanically from the trusted plan.
 
@@ -289,7 +351,9 @@ def expand_reply(plan, plan_sha, reply, reply_sha):
             or fingerprint(reply) != reply_sha):
         raise ValueError('documentary_plan_reply_mismatch')
     entries = {}
-    for row in reply['reviews']:
+    for row in _expand_review_rows(plan, reply['reviews']):
+        if len(entries) >= MAX_ENTRIES:
+            raise ValueError('documentary_plan_entry_limit')
         fields(row, {'task_sha256', 'review', 'decision'})
         key = require_digest(row['task_sha256'])
         task = plan['tasks'].get(key)

@@ -269,6 +269,119 @@ class DocumentaryPreparationTests(unittest.TestCase):
                                  fingerprint(reply), as_of=DAY)
         self.assertEqual(self.count(), 0)
 
+    def shared_chapter_reply(self):
+        docs = [document(url='https://www.marxists.org/archive/test/chapter-' + str(i) + '.htm')
+                for i in range(2)]
+        rows = [self.save('Reviewed chapter passage ' + str(i), doc)
+                for i, doc in enumerate(docs)]
+        plan = self.plan(rows)
+        urls = [doc.url for doc in docs]
+        common = {'reviewer': 'Synthetic reviewer', 'reviewed_on': '2026-01-01',
+                  'valid_until': None, 'evidence_urls': ['https://example.org/edition'],
+                  'note': 'Synthetic common review of both explicitly listed chapter documents.'}
+        meta = dict.fromkeys(COMMON_EDITION_FIELDS - {'link'})
+        meta.update(authors='Synthetic author', work='Synthetic edition', publisher='Synthetic publisher')
+        groups = [
+            {'task_sha256s': [key for key, task in plan['tasks'].items()
+                              if task['scope']['kind'] == 'edition'],
+             'reviewed_target_urls': urls, 'review': deepcopy(common),
+             'decision': {'metadata': meta, 'applies_to_all_passages': True,
+                          'missing_metadata_reviewed': True, 'translation_credit_reviewed': True}},
+            {'task_sha256s': [key for key, task in plan['tasks'].items()
+                              if task['scope']['kind'] == 'rights_document'],
+             'reviewed_target_urls': urls, 'review': deepcopy(common),
+             'decision': {'status': 'reuse_reviewed', 'basis': 'public_domain',
+                          'conditions': 'Synthetic review of the rights for both documents.',
+                          'all_passages_covered': True, 'all_conditions_representable': True}},
+        ]
+        for number, (key, task) in enumerate(
+                ((key, task) for key, task in plan['tasks'].items()
+                 if task['scope']['kind'] == 'passage'), 1):
+            doc = plan['documents'][task['document_sha256']]
+            groups.append({'task_sha256': key,
+                           'review': {**deepcopy(common), 'evidence_urls': [doc['url']]},
+                           'decision': {'status': 'confirmed', 'page': str(number),
+                                        'location': 'Chapter passage',
+                                        'same_work_and_authorship_confirmed': True,
+                                        'full_meaning_and_boundaries_confirmed': True,
+                                        'passage_metadata_reviewed': True}})
+        return docs, rows, plan, {'schema': REPLY, 'plan_sha256': fingerprint(plan),
+                                   'reviews': groups}
+
+    def test_shared_chapter_reply_records_reusable_exact_document_scopes(self):
+        docs, rows, plan, reply = self.shared_chapter_reply()
+        before = deepcopy(reply)
+        batch = expand_reply(plan, fingerprint(plan), reply, fingerprint(reply))
+        self.assertEqual(len(batch['attestations']), 6)
+        for value in batch['attestations']:
+            self.assertIn(value['document']['url'], [doc.url for doc in docs])
+            if value['scope']['kind'] == 'edition':
+                self.assertEqual(value['decision']['metadata']['link'], value['document']['url'])
+                self.assertEqual(value['review']['evidence_urls'],
+                                 ['https://example.org/edition', value['document']['url']])
+        result = record_planned_reply(self.registry, plan, fingerprint(plan), reply,
+                                      fingerprint(reply), as_of=DAY)
+        self.assertEqual(result['inserted'], 6)
+        self.assertEqual(result['remaining_missing_by_kind'], {})
+        self.assertEqual(record_planned_reply(self.registry, plan, fingerprint(plan), reply,
+                                             fingerprint(reply), as_of=DAY)['already_present'], 6)
+        self.assertEqual(reply, before)
+        for doc, row in zip(docs, rows):
+            applicability = self.store.applicability(
+                row['entry_sha256'], document_identity(doc), target_origin=ORIGIN,
+                target_policy_sha256=POLICY, use_sha256='2'*64, as_of=DAY)
+            self.assertEqual(applicability['status'], 'reviews_available')
+        # A later Work using a different passage in an already reviewed
+        # chapter needs only its own passage attestation.
+        next_rows = [self.save('Later Work passage ' + str(i), doc, span=[21, 43])
+                     for i, doc in enumerate(docs)]
+        self.assertEqual(summarize(self.plan(next_rows))['missing_by_kind'], {'passage': 2})
+        unknown = self.save('Unreviewed chapter.',
+                            document(url='https://www.marxists.org/archive/test/chapter-3.htm'))
+        self.assertEqual(summarize(self.plan([unknown]))['missing_by_kind'],
+                         {'edition': 1, 'rights_document': 1, 'passage': 1})
+        self.assertEqual(self.count(), 6)
+
+    def test_shared_chapter_reply_rejects_nonexplicit_or_contextual_scope(self):
+        _, _, plan, original = self.shared_chapter_reply()
+        for fault in ('url', 'duplicate', 'scope', 'link', 'rights', 'overlap',
+                      'outside_plan', 'missing_evidence'):
+            with self.subTest(fault=fault):
+                reply = deepcopy(original)
+                edition, rights = reply['reviews'][:2]
+                if fault == 'url':
+                    edition['reviewed_target_urls'][0] = 'https://example.org/unreviewed'
+                elif fault == 'duplicate':
+                    edition['task_sha256s'][1] = edition['task_sha256s'][0]
+                elif fault == 'scope':
+                    edition['task_sha256s'][0] = reply['reviews'][2]['task_sha256']
+                elif fault == 'link':
+                    edition['decision']['metadata']['link'] = edition['reviewed_target_urls'][0]
+                elif fault == 'rights':
+                    rights['decision']['basis'] = 'reviewed_quotation_exception'
+                elif fault == 'overlap':
+                    reply['reviews'].append(deepcopy(edition))
+                elif fault == 'outside_plan':
+                    edition['task_sha256s'][0] = 'f'*64
+                elif fault == 'missing_evidence':
+                    rights['review']['evidence_urls'] = []
+                with self.assertRaises(ValueError):
+                    record_planned_reply(self.registry, plan, fingerprint(plan), reply,
+                                         fingerprint(reply), as_of=DAY)
+                self.assertEqual(self.count(), 0)
+
+    def test_shared_chapter_reply_cannot_overwrite_concurrent_review(self):
+        _, _, plan, reply = self.shared_chapter_reply()
+        batch = expand_reply(plan, fingerprint(plan), reply, fingerprint(reply))
+        edition = next(value for value in batch['attestations']
+                       if value['scope']['kind'] == 'edition')
+        edition['decision']['metadata']['publisher'] = 'A competing publisher'
+        self.store.record(edition)
+        with self.assertRaisesRegex(ValueError, 'stale_review'):
+            record_planned_reply(self.registry, plan, fingerprint(plan), reply,
+                                 fingerprint(reply), as_of=DAY)
+        self.assertEqual(self.count(), 1)
+
     def test_compact_reply_cli_with_already_reviewed_edition(self):
         first = self.plan()
         edition = self.edition(first)
