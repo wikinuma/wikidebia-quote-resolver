@@ -301,6 +301,27 @@ revue dans la réponse ou celle déjà applicable dans le plan. Rien
 d'autre n'est déduit. Seules les tâches réellement résolues sont
 renvoyées ; il est possible de rendre un lot partiel.
 
+**Plusieurs chapitres de la même édition.** Dans la même liste `reviews`,
+une entrée peut remplacer `task_sha256` par `task_sha256s` (au moins
+deux tâches distinctes, toutes de type `edition` ou toutes de type
+`rights_document`) et `reviewed_target_urls` (les URL exactes des
+documents effectivement couverts par cette décision). Le réviseur fournit
+une seule `review` complète avec les preuves communes et une seule
+`decision` explicite. Pour `edition`, omettre uniquement
+`decision.metadata.link`, calculé à partir du document de chaque tâche.
+Les autres métadonnées et crédits doivent correspondre à tous les membres ;
+des éditions différentes exigent des groupes distincts. Pour les droits,
+seules des décisions positives de portée documentaire sont mutualisables ;
+les exceptions contextuelles et les permissions de conservation restent
+individuelles. Chaque passage conserve également sa revue propre.
+Le registre enregistre les attestations ordinaires, liées aux documents
+exacts et à leur reçu d'origine. Les futurs Works peuvent reprendre ces
+attestations par le mécanisme portable existant. Aucun rapprochement
+automatique sur un préfixe d'URL ni extension à un nouveau chapitre non
+revu ; aucun nouveau format de preuve, aucune nouvelle commande.
+Les conflits de décisions et les tâches devenues obsolètes gardent les
+protections transactionnelles habituelles.
+
     python registry_transfer.py --state "$STATE" record-attestations \
         --plan "$PRIVATE/documentary-plan.json" --plan-sha256 "$PLAN_SHA" \
         --reply "$PRIVATE/documentary-reply.json" --sha256 "$REPLY_SHA"
